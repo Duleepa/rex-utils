@@ -25,6 +25,7 @@ usage: rex-tabs COMMAND [--controller BLOCK]
   send TARGET [--no-enter] [--force] -- TEXT      (TEXT "-" reads stdin)
   watch [--interval SECS] [--timeout SECS] [--once] [--replay]
   board [--interval SECS]
+  marks on|off|clear
   help | version
 
 TARGET is a worker name or an owned block ID. The controller defaults to $REX_BLOCK.
@@ -142,15 +143,16 @@ put_file() {
   TMP=""
 }
 
-# Sets R_BLOCK R_CONTROLLER R_NAME R_ORIGIN R_EXPECT R_AGE from a record file.
+# Sets R_BLOCK R_CONTROLLER R_NAME R_ORIGIN R_EXPECT R_AGE R_CREATED from a record file.
 load_record() {
   local line
   [ -f "$1" ] || return 1
   line=$(jq -r 'select(.version == 1
       and ([.block_id, .controller, .name, .origin] | all(type == "string")))
     | [.block_id, .controller, .name, .origin, (.expect_status == true),
-       (try ((now - (.created_at | fromdateiso8601)) | floor) catch 0)] | @tsv' "$1" 2>/dev/null)
-  IFS=$'\t' read -r R_BLOCK R_CONTROLLER R_NAME R_ORIGIN R_EXPECT R_AGE <<<"$line"
+       (try ((now - (.created_at | fromdateiso8601)) | floor) catch 0),
+       (.created_at // "" | tostring)] | @tsv' "$1" 2>/dev/null)
+  IFS=$'\t' read -r R_BLOCK R_CONTROLLER R_NAME R_ORIGIN R_EXPECT R_AGE R_CREATED <<<"$line"
   if [ -n "$line" ] && is_block "$R_BLOCK" && is_block "$R_CONTROLLER" && is_name "$R_NAME" \
      && [ "$1" = "$(record_path "$R_BLOCK")" ]; then
     return 0
@@ -247,6 +249,232 @@ resolve() {
   [ "$R_CONTROLLER" = "$CONTROLLER" ] || die 4 "$1 is owned by $R_CONTROLLER"
 }
 
+# ---- tab marks -------------------------------------------------------------
+#
+# A controller's tab is labelled "◆ Controller · ...", a worker's "↳ NAME".
+# Nothing here edits a worker record. One pass works out every tab's label from
+# all records together, so records never fight over a tab, and applies the
+# difference. $STATE/tabs.json remembers what to put back:
+#   {version:1, order:[{controller,block}],
+#    tabs:{WINDOW:{original, ctx, set, prev}}}
+# original null means the tab had Rex's automatic name. set is the label we
+# last gave it (prev: the one before, while a rename is in flight). A tab whose
+# label is neither was renamed by the user and is left alone.
+
+JQ_PLAN="$JQ_CLEAN"'
+def tidy: (clean // "") | gsub("[\t\n]"; " ") | sub("^ +"; "") | sub(" +$"; "");
+def cap($n): .[0:$n] | sub(" +$"; "");
+def placeholder($w): "Window " + $w[-8:];
+def names: reduce .[].name as $n ([]; if index([$n]) then . else . + [$n] end) | join(", ");
+
+($records | split("\n") | map(select(. != "") | split("\t")
+   | {block: .[0], controller: .[1], name: .[2], created: (.[3] // "")})
+ | sort_by([.created, .block])) as $rs
+| [($st.order // [])[] | . as $o
+   | select(any($rs[]; .block == $o.block and .controller == $o.controller))] as $kept
+| ($kept + [$rs[] | {controller, block} | . as $p
+     | select(any($kept[]; .block == $p.block and .controller == $p.controller) | not)]) as $order
+| [$order[] | . as $o
+   | first($rs[] | select(.block == $o.block and .controller == $o.controller))] as $recs
+| [$views[] | .session_id as $s | .windows[]
+   | {w: .window_id, s: $s, label: (.label // ""), blocks: [.layers[]?.blocks[]?.block_id]}] as $wins
+| (reduce $wins[] as $x ({}; reduce $x.blocks[] as $b (.; .[$b] = $x.w))) as $of
+
+| [$wins[] | . as $x | $x.w as $w | $x.label as $cur
+   | ($st.tabs[$w] // null) as $e
+   | [$recs[] | select($of[.block] == $w)] as $mine
+   | [$mine[] | select($of[.controller] != $w)] as $ext
+   | first(($recs[] | select($of[.controller] == $w) | .controller), null) as $ctl
+   | ($cur == "" or $cur == placeholder($w)) as $auto
+   | (if $e != null then $e.original elif $auto then null else ($cur | tidy) end) as $orig
+   | (if $e != null and ($e | has("ctx")) then $e.ctx
+      elif $ctl == null then null
+      else ($orig // $cwds[$ctl] // "") | tidy
+        | if ascii_downcase == "controller" then "" else cap(60) end
+      end) as $ctx
+   | (if $mode == "clear" then null
+      elif $ctl != null and ($ext | length) > 0 then "↳ ◆ " + ($ext | names)
+      elif $ctl != null then "◆ Controller" + (if $ctx == "" then "" else " · " + $ctx end)
+      elif ($mine | length) > 0 then "↳ " + ($mine | names)
+      else null end
+      | if . == null then null else cap(128) end) as $want
+   | ($e != null and ($cur == $e.set or $cur == $e.prev)) as $ours
+   | ({original: $orig} + (if $ctx == null then {} else {ctx: $ctx} end)) as $base
+   | if $want != null then
+       if $e == null and $cur == $want then empty
+       elif $e == null or ($ours and $cur != $want) then
+         {w: $w, s: $x.s, label: $want,
+          before: ($base + {set: $want, prev: $cur}), after: ($base + {set: $want})}
+       elif $ours then {w: $w, after: ($base + {set: $cur})}
+       else {w: $w, after: $e} end
+     elif $ours then
+       (($e.original) // placeholder($w)) as $back
+       | if $cur == $back then empty
+         else {w: $w, s: $x.s, label: ($e.original // ""),
+               before: ($e + {set: $back, prev: $cur}), after: null} end
+     else empty end
+  ] as $tabs
+
+# Moves: below the controller of each tab in scope, its workers in the order
+# they were added, each followed by its own workers. Same session only.
+| (reduce $wins[] as $x ({}; .[$x.w] = $x.s)) as $session
+| (reduce ($recs | to_entries[]) as $r ({};
+     $of[$r.value.block] as $c | $of[$r.value.controller] as $p
+     | if $c == null or $p == null or $c == $p or has($c) then .
+       else .[$c] = {p: $p, i: $r.key} end)) as $up
+| def children($p): [$up | to_entries[]
+      | select(.value.p == $p and $session[.key] == $session[$p])] | sort_by(.value.i) | map(.key);
+  def top: {w: ., seen: {}}
+    | until(.w as $w | .seen[$w] or $up[$w] == null or $session[$up[$w].p] != $session[$w];
+        .seen[.w] = true | .w = $up[.w].p)
+    | .w;
+  def subtree: {todo: [.], seen: {}, out: []}
+    | until(.todo == [];
+        .todo[0] as $w | .todo |= .[1:]
+        | if .seen[$w] then . else .seen[$w] = true | .out += [$w] | .todo = children($w) + .todo end)
+    | .out;
+  (if $mode == "clear" then []
+   else [$scope[] | $of[.] // empty | top] | unique end) as $roots
+| (reduce $roots[] as $root (
+     {ids: (reduce $wins[] as $x ({}; .[$x.s] += [$x.w])), moves: []};
+     $session[$root] as $s
+     | reduce ($root | subtree)[1:][] as $w (. + {prev: $root};
+         .prev as $prev | (.ids[$s] | index([$prev])) as $i
+         | if .ids[$s][$i + 1] == $w then .
+           else .moves += [{s: $s, w: $w, after: $prev}]
+             | .ids[$s] |= ((. - [$w]) | index([$prev]) as $j | .[0:$j + 1] + [$w] + .[$j + 1:])
+           end
+         | .prev = $w)
+   ) | .moves) as $moves
+| {order: $order, tabs: $tabs, moves: $moves}'
+
+# Mark calls are short: a slow or stuck server must not hold up a command.
+mark_rx() { [ "$SECONDS" -lt "$DEADLINE" ] && "$REX_BIN" --autostart=false --timeout 2s "$@" </dev/null; }
+
+save_tabs() { # JSON
+  put_file "$STATE/tabs.json" "$1"
+}
+
+# The work of one pass; run it through sync_marks. MODE is sync or clear, the
+# other arguments are the controllers whose workers may be moved.
+sync_pass() { # MODE [CONTROLLER...]
+  local mode=$1 scope st records="" f sessions s out views="" cwds='{}' ctl plan failed="[]" w label after rc=0 i=0
+  shift
+  DEADLINE=$((SECONDS + 5))
+  while ! mkdir "$STATE/tabs.lock" 2>/dev/null; do
+    if older_than_60 "$STATE/tabs.lock"; then rmdir "$STATE/tabs.lock" 2>/dev/null; continue; fi
+    i=$((i + 1))
+    [ "$i" -lt 50 ] || return 1
+    sleep 0.1
+  done
+  LOCK="$STATE/tabs.lock"
+  DEADLINE=$((SECONDS + 5))
+
+  st='{"version":1,"order":[],"tabs":{}}'
+  if [ -f "$STATE/tabs.json" ]; then
+    # Unreadable: going on would take our own marks for the user's names.
+    st=$(jq -ce 'select(.version == 1)' "$STATE/tabs.json" 2>/dev/null) || return 1
+  fi
+  for f in "$STATE"/workers/*.json; do
+    load_record "$f" || continue
+    records="$records$R_BLOCK	$R_CONTROLLER	$R_NAME	$R_CREATED
+"
+  done
+  [ -n "$records" ] || [ -f "$STATE/tabs.json" ] || return 0
+
+  sessions=$(mark_rx ls --json 2>/dev/null) || return 6
+  sessions=$(printf '%s' "$sessions" | jq -r '.sessions[].session_id') || return 6
+  while read -r s; do
+    [ -n "$s" ] || continue
+    out=$(mark_rx window ls -s "$s" --json 2>/dev/null); rc=$?
+    [ "$rc" -ne 3 ] || continue
+    # A partial picture would look like closed tabs.
+    [ "$rc" -eq 0 ] || return 6
+    views="$views$out
+"
+  done <<<"$sessions"
+  views=$(printf '%s' "$views" | jq -cs .) || return 1
+
+  # A controller tab nobody named is called after its directory.
+  if [ "$mode" != clear ]; then
+    while read -r ctl; do
+      [ -n "$ctl" ] || continue
+      out=$(mark_rx block call -s "$ctl" -b "$ctl" process 2>/dev/null) || continue
+      cwds=$(printf '%s' "$out" | jq -c --argjson m "$cwds" --arg b "$ctl" '
+        (.child.cwd // .foreground.cwd // "") as $d
+        | $m + {($b): (if $d == .home or $d == "/" then "" else $d | split("/") | last // "" end)}') || return 1
+    done <<<"$(printf '%s' "$records" | cut -f2 | LC_ALL=C sort -u)"
+  fi
+
+  scope=$(for ctl in "$@"; do printf '%s\n' "$ctl"; done | jq -Rsc 'split("\n") | map(select(. != ""))') || return 1
+  plan=$(jq -cn --arg records "$records" --argjson views "$views" --argjson st "$st" \
+    --argjson cwds "$cwds" --argjson scope "$scope" --arg mode "$mode" "$JQ_PLAN") || return 1
+
+  # Remember the originals before touching anything.
+  save_tabs "$(printf '%s' "$plan" | jq -c '
+    {version:1, order, tabs: (reduce .tabs[] as $t ({}; .[$t.w] = ($t.before // $t.after)))}')"
+
+  rc=0
+  while IFS=$'\t' read -r s w label; do
+    [ -n "$w" ] || continue
+    mark_rx window rename -s "$s" "$w" -- "$label" >/dev/null 2>&1 && continue
+    failed=$(printf '%s' "$failed" | jq -c --arg w "$w" '. + [$w]') || return 1
+    rc=1
+  done <<<"$(printf '%s' "$plan" | jq -r '.tabs[] | select(has("label")) | [.s, .w, .label] | join("\t")')"
+
+  while IFS=$'\t' read -r s w after; do
+    [ -n "$w" ] || continue
+    mark_rx window move -s "$s" "$w" --after "$after" >/dev/null 2>&1 || rc=1
+  done <<<"$(printf '%s' "$plan" | jq -r '.moves[] | [.s, .w, .after] | join("\t")')"
+
+  # A failed rename keeps its "before" entry, so a later pass tries again.
+  after=$(printf '%s' "$plan" | jq -c --argjson failed "$failed" '
+    {version:1, order, tabs: (reduce .tabs[] as $t ({};
+       (if $t.w as $w | $failed | index([$w]) then $t.before else $t.after end) as $e
+       | if $e == null then . else .[$t.w] = $e end))}') || return 1
+  if [ "$after" = '{"version":1,"order":[],"tabs":{}}' ]; then rm -f "$STATE/tabs.json"
+  else save_tabs "$after"; fi
+  return $rc
+}
+
+# Runs a pass in a subshell, so that nothing in it can end or print into the
+# command that asked for it.
+sync_marks() { # MODE [CONTROLLER...]
+  (
+    LOCK=""; TMP=""; CLAIM=""
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    sync_pass "$@"
+  ) >/dev/null 2>&1
+}
+
+# After a command has done its work: never changes its output or exit code.
+mark_tabs() { # CONTROLLER
+  [ -e "$STATE/marks-off" ] || sync_marks sync "$1" || true
+}
+
+cmd_marks() {
+  local rc=0 scope
+  [ $# -eq 1 ] || die 2 "usage: marks on|off|clear"
+  case $1 in on|off|clear) ;; *) die 2 "usage: marks on|off|clear" ;; esac
+  init_state
+  case $1 in
+    on)
+      rm -f "$STATE/marks-off" || die 1 "cannot write state"
+      scope=$(workers_of "" | cut -f3 | LC_ALL=C sort -u)
+      # Block IDs hold no spaces.
+      # shellcheck disable=SC2086
+      sync_marks sync $scope; rc=$? ;;
+    off)
+      : >"$STATE/marks-off" || die 1 "cannot write state"
+      sync_marks clear; rc=$? ;;
+    clear) sync_marks clear; rc=$? ;;
+  esac
+  [ "$rc" -ne 6 ] || die 6 "rex is unavailable; tab names are unchanged"
+  [ "$rc" -eq 0 ] || die 1 "some tabs could not be updated; run it again"
+}
+
 # ---- commands --------------------------------------------------------------
 
 cmd_spawn() {
@@ -289,6 +517,7 @@ cmd_spawn() {
   else
     printf '%s\t%s\n' "$name" "$block"
   fi
+  mark_tabs "$CONTROLLER"
 }
 
 cmd_adopt() {
@@ -321,6 +550,7 @@ cmd_adopt() {
   drop_seen "$CONTROLLER" "$block"
   keep_claim "$block"
   if [ "$json" = true ]; then printf '%s\n' "$record"; else printf '%s\t%s\n' "$name" "$block"; fi
+  mark_tabs "$CONTROLLER"
 }
 
 cmd_release() {
@@ -346,6 +576,7 @@ cmd_release() {
   drop_name "$CONTROLLER" "$R_NAME" "$R_BLOCK"
   drop_seen "$CONTROLLER" "$R_BLOCK"
   drop_lock
+  mark_tabs "$CONTROLLER"
 }
 
 cmd_takeover() {
@@ -391,6 +622,7 @@ cmd_takeover() {
     fi
     drop_lock
   done <<<"$list"
+  mark_tabs "$CONTROLLER"
   [ "$skipped" -eq 0 ] || exit 4
 }
 
@@ -762,7 +994,7 @@ main() {
   case $cmd in
     help|-h|--help) usage; return 0 ;;
     version|--version) echo "rex-tabs $VERSION"; return 0 ;;
-    spawn|adopt|release|takeover|list|controllers|output|send|watch|board) ;;
+    spawn|adopt|release|takeover|list|controllers|output|send|watch|board|marks) ;;
     "") usage >&2; exit 2 ;;
     *) die 2 "unknown command: $cmd" ;;
   esac

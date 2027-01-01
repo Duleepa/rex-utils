@@ -1,0 +1,774 @@
+#!/bin/bash
+# rex-tabs: a controller tab owns worker tabs, watches them and answers questions about them.
+set -u -o pipefail
+
+VERSION=0.1.0
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin"
+REX_BIN=${REX_TABS_REX:-rex}
+STATE=${REX_TABS_STATE:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/rex-tabs}
+CLAIM=""      # name claim to undo if we exit early
+LOCK=""       # lock directory to remove on exit
+TMP=""        # temp file to remove on exit
+WARNED=" "
+
+usage() {
+  cat <<'USAGE'
+usage: rex-tabs COMMAND [--controller BLOCK]
+
+  spawn NAME [--cwd DIR] [--expect-status] [--focus] [--json] -- CMD [ARG...]
+  adopt BLOCK --name NAME [--json]
+  release TARGET [--close]
+  takeover OLD_CONTROLLER [--force]
+  list [TARGET] [--all] [--json]
+  controllers [--json]
+  output TARGET [--lines N]
+  send TARGET [--no-enter] [--force] -- TEXT      (TEXT "-" reads stdin)
+  watch [--interval SECS] [--timeout SECS] [--once] [--replay]
+  board [--interval SECS]
+  help | version
+
+TARGET is a worker name or an owned block ID. The controller defaults to $REX_BLOCK.
+USAGE
+}
+
+say_err() { printf 'rex-tabs: %s\n' "$1" >&2; }
+die() { say_err "$2"; exit "$1"; }
+
+cleanup() {
+  [ -n "$TMP" ] && rm -f "$TMP"
+  [ -n "$CLAIM" ] && rm -f "$CLAIM"
+  [ -n "$LOCK" ] && rmdir "$LOCK" 2>/dev/null
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---- jq programs -----------------------------------------------------------
+
+# Removes control characters (except tab and newline), line separators and
+# bidirectional overrides from anything a worker can influence.
+JQ_CLEAN='def clean: if type == "string" then
+  explode | map(select(. == 9 or . == 10 or (. >= 32 and . < 127)
+    or (. >= 160 and . != 8232 and . != 8233 and (. < 8234 or . > 8238) and (. < 8294 or . > 8297))))
+  | implode else null end;'
+
+JQ_STATE="$JQ_CLEAN"'
+def rank: {"blocked":5,"error":4,"working":3,"done":2,"idle":1}[.];
+def pname: if . == null then null else
+  ((.script // .argv0 // .name // "") | split("/") | last // "" | ltrimstr("-") | clean) end;
+{state:"none",kind:null,msg:null,app:null,updated_at:null,exit_code:null,stale:false,
+ process: (($p.foreground // $p.child) | pname)}
+| if $p.last_exit != null and $p.child == null then
+    . + {state:"exited", exit_code:$p.last_exit.exit_code, process:null}
+  elif (($s.records // []) | length) == 0 then .
+  else
+    ($s.records
+     | map(.state = (if (.state | rank) then .state else "idle" end))
+     | sort_by([(.state | rank), .updated_at]) | last) as $r
+    | . + {state:$r.state, kind:($r.kind | clean), msg:($r.msg | clean),
+           app:(($r.app // $r.effective_app) | clean), updated_at:($r.updated_at | clean),
+           # stale: reported by a process that is no longer in the foreground.
+           stale:($r.owner.pid != null and $p.foreground.pid != null
+                  and $r.owner.pid != $p.foreground.pid)}
+  end'
+
+CLOSED_JSON='{"state":"closed","kind":null,"msg":null,"app":null,"updated_at":null,"exit_code":null,"process":null}'
+
+# ---- rex -------------------------------------------------------------------
+
+rx() { "$REX_BIN" --autostart=false "$@" </dev/null; }
+
+# Every per-block call passes -s BLOCK: without it rex only searches the
+# caller's session and reports blocks elsewhere as not found.
+block_call() { rx block call -s "$1" -b "$1" "$2"; }
+
+unavailable() { die 6 "rex is unavailable"; }
+
+# Sets SJ to the live state of a block. Returns 6 if rex cannot answer.
+read_state() {
+  local p s rc
+  REX_RC=0
+  s=$(block_call "$1" program_status 2>/dev/null); rc=$?
+  if [ "$rc" -eq 0 ]; then
+    p=$(block_call "$1" process 2>/dev/null); rc=$?
+  fi
+  if [ "$rc" -eq 3 ]; then SJ=$CLOSED_JSON; return 0; fi
+  if [ "$rc" -ne 0 ]; then REX_RC=$rc; return 6; fi
+  SJ=$(jq -cn --argjson p "$p" --argjson s "$s" "$JQ_STATE" 2>/dev/null) || return 6
+  [ -n "$SJ" ] || return 6
+}
+
+state_of() { printf '%s' "$SJ" | jq -r .state; }
+
+# ---- state files -----------------------------------------------------------
+
+is_block() { [[ "$1" =~ ^block:[A-Za-z0-9-]{1,64}$ ]]; }
+is_name() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$ ]]; }
+
+init_state() {
+  umask 077
+  mkdir -p "$STATE/workers" "$STATE/names" "$STATE/seen" "$STATE/watch" || die 1 "cannot create state directory"
+  chmod 700 "$STATE" || die 1 "cannot protect state directory"
+}
+
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+
+older_than_60() {
+  local m
+  m=$(mtime "$1") || return 1
+  [ $(( $(date +%s) - m )) -gt 60 ]
+}
+
+take_lock() {
+  local i=0
+  while ! mkdir "$1" 2>/dev/null; do
+    if older_than_60 "$1"; then rmdir "$1" 2>/dev/null; continue; fi
+    i=$((i + 1))
+    [ "$i" -lt 50 ] || die 1 "state is locked: $1"
+    sleep 0.1
+  done
+  LOCK=$1
+}
+
+drop_lock() { rmdir "$LOCK" 2>/dev/null; LOCK=""; }
+
+record_path() { printf '%s/workers/%s.json' "$STATE" "${1#block:}"; }
+
+# Writes a file atomically: put_file PATH CONTENT
+put_file() {
+  TMP=$(mktemp "${1%/*}/.tmp.XXXXXX") || die 1 "cannot write state"
+  printf '%s\n' "$2" >"$TMP" && mv -f "$TMP" "$1" || die 1 "cannot write state"
+  TMP=""
+}
+
+# Sets R_BLOCK R_CONTROLLER R_NAME R_ORIGIN R_EXPECT R_AGE from a record file.
+load_record() {
+  local line
+  [ -f "$1" ] || return 1
+  line=$(jq -r 'select(.version == 1
+      and ([.block_id, .controller, .name, .origin] | all(type == "string")))
+    | [.block_id, .controller, .name, .origin, (.expect_status == true),
+       (try ((now - (.created_at | fromdateiso8601)) | floor) catch 0)] | @tsv' "$1" 2>/dev/null)
+  IFS=$'\t' read -r R_BLOCK R_CONTROLLER R_NAME R_ORIGIN R_EXPECT R_AGE <<<"$line"
+  if [ -n "$line" ] && is_block "$R_BLOCK" && is_block "$R_CONTROLLER" && is_name "$R_NAME" \
+     && [ "$1" = "$(record_path "$R_BLOCK")" ]; then
+    return 0
+  fi
+  [ -f "$1" ] || return 1
+  case $WARNED in
+    *" $1 "*) ;;
+    *) say_err "skipping unreadable record: $1"; WARNED="$WARNED$1 " ;;
+  esac
+  return 1
+}
+
+# Prints "NAME<TAB>BLOCK<TAB>CONTROLLER" for a controller's workers ("" = all), by name.
+workers_of() {
+  local f
+  for f in "$STATE"/workers/*.json; do
+    load_record "$f" || continue
+    [ -z "$1" ] || [ "$R_CONTROLLER" = "$1" ] || continue
+    printf '%s\t%s\t%s\n' "$R_NAME" "$R_BLOCK" "$R_CONTROLLER"
+  done | LC_ALL=C sort
+}
+
+block_of_name() { workers_of "$1" | awk -F'\t' -v n="$2" '$1 == n { print $2; exit }'; }
+
+# Claims NAME for CONTROLLER and sets CLAIM. Returns 1 if the name is taken.
+claim_name() {
+  local dir="$STATE/names/${1#block:}" f held owner
+  mkdir -p "$dir" || die 1 "cannot write state"
+  f="$dir/$2"
+  if ! ( set -C; echo pending >"$f" ) 2>/dev/null; then
+    older_than_60 "$f" || return 1
+    take_lock "$dir/.lock.$2"
+    # Check again under the lock: someone else may have reclaimed it.
+    if [ -f "$f" ]; then
+      older_than_60 "$f" || { drop_lock; return 1; }
+      [ -z "$(block_of_name "$1" "$2")" ] || { drop_lock; return 1; }
+      rm -f "$f"
+    fi
+    ( set -C; echo pending >"$f" ) 2>/dev/null || { drop_lock; return 1; }
+    drop_lock
+  fi
+  owner=$(block_of_name "$1" "$2")
+  if [ -n "$owner" ]; then
+    held=$owner
+    printf '%s\n' "$held" >"$f"
+    return 1
+  fi
+  CLAIM=$f
+}
+
+keep_claim() { printf '%s\n' "$1" >"$CLAIM"; CLAIM=""; }
+
+drop_name() { # CONTROLLER NAME BLOCK
+  local f="$STATE/names/${1#block:}/$2"
+  [ -f "$f" ] && [ "$(cat "$f" 2>/dev/null)" = "$3" ] && rm -f "$f"
+  return 0
+}
+
+drop_seen() { rm -f "$STATE/seen/${1#block:}/${2#block:}"; }
+
+# Creates a record; fails if the block already has an owner.
+create_record() { # BLOCK JSON
+  local path rc=0
+  path=$(record_path "$1")
+  TMP=$(mktemp "$STATE/workers/.tmp.XXXXXX") || die 1 "cannot write state"
+  printf '%s\n' "$2" >"$TMP" || die 1 "cannot write state"
+  ln "$TMP" "$path" 2>/dev/null || rc=1
+  rm -f "$TMP"; TMP=""
+  return $rc
+}
+
+record_json() { # BLOCK NAME ORIGIN EXPECT COMMAND_JSON CWD_JSON
+  jq -cn --arg b "$1" --arg c "$CONTROLLER" --arg n "$2" --arg o "$3" --argjson e "$4" \
+    --argjson cmd "$5" --argjson cwd "$6" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{version:1,block_id:$b,controller:$c,name:$n,origin:$o,expect_status:$e,command:$cmd,cwd:$cwd,created_at:$at}'
+}
+
+need_controller() {
+  [ -n "$CONTROLLER" ] || die 2 "no controller: pass --controller BLOCK or run inside Rex"
+  is_block "$CONTROLLER" || die 2 "controller must be a full block ID (block:...)"
+}
+
+# Resolves TARGET to an owned worker and loads its record.
+resolve() {
+  local block
+  need_controller
+  case $1 in
+    block:*) is_block "$1" || die 3 "unknown target: not a block ID"; block=$1 ;;
+    *) is_name "$1" || die 3 "unknown target: $1"
+       block=$(block_of_name "$CONTROLLER" "$1")
+       [ -n "$block" ] || die 3 "unknown target: $1" ;;
+  esac
+  load_record "$(record_path "$block")" || die 3 "unknown target: $1"
+  [ "$R_CONTROLLER" = "$CONTROLLER" ] || die 4 "$1 is owned by $R_CONTROLLER"
+}
+
+# ---- commands --------------------------------------------------------------
+
+cmd_spawn() {
+  local name="" cwd=$PWD expect=false focus=false json=false sep=false out err rc block window cmd record arg
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --cwd) [ $# -ge 2 ] || die 2 "--cwd needs a directory"; cwd=$2; shift ;;
+      --expect-status) expect=true ;;
+      --focus) focus=true ;;
+      --json) json=true ;;
+      --) sep=true; shift; break ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$name" ] || die 2 "put the command after --"; name=$1 ;;
+    esac
+    shift
+  done
+  need_controller
+  is_name "$name" || die 2 "NAME must be 1-32 of A-Z a-z 0-9 . _ - and not start with . or -"
+  [ "$sep" = true ] && [ $# -gt 0 ] || die 2 "usage: spawn NAME [options] -- CMD [ARG...]"
+  cwd=$(cd -- "$cwd" 2>/dev/null && pwd) || die 2 "no such directory"
+  cmd=$(for arg in "$@"; do jq -n --arg a "$arg" '$a'; done | jq -cs .) || die 1 "cannot encode command"
+
+  init_state
+  claim_name "$CONTROLLER" "$name" || die 4 "name already in use: $name"
+  TMP=$(mktemp "$STATE/workers/.tmp.XXXXXX") || die 1 "cannot write state"
+  out=$(rx window new "$name" -s "$CONTROLLER" -c "$cwd" --keep-open --focus=$focus --json -- "$@" 2>"$TMP"); rc=$?
+  err=$(LC_ALL=C tr -d '\000-\010\013-\037\177' <"$TMP" | head -n 3)
+  rm -f "$TMP"; TMP=""
+  [ "$rc" -ne 3 ] || die 3 "controller block not found: $CONTROLLER"
+  [ "$rc" -eq 0 ] || die 6 "rex window new failed: $err"
+  block=$(printf '%s' "$out" | jq -r '.block_ids[0] // empty' 2>/dev/null)
+  window=$(printf '%s' "$out" | jq -r '.window_id // empty' 2>/dev/null)
+  is_block "$block" || die 1 "unexpected reply from rex window new; check for a new tab named $name"
+  record=$(record_json "$block" "$name" spawn $expect "$cmd" "$(jq -n --arg d "$cwd" '$d')")
+  create_record "$block" "$record" || die 4 "new block $block already has an owner; its tab is still open"
+  drop_seen "$CONTROLLER" "$block"
+  keep_claim "$block"
+  if [ "$json" = true ]; then
+    printf '%s' "$record" | jq -c --arg w "$window" '. + {window_id:$w}'
+  else
+    printf '%s\t%s\n' "$name" "$block"
+  fi
+}
+
+cmd_adopt() {
+  local block="" name="" json=false expect=false out rc record
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --name) [ $# -ge 2 ] || die 2 "--name needs a value"; name=$2; shift ;;
+      --json) json=true ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$block" ] || die 2 "too many arguments"; block=$1 ;;
+    esac
+    shift
+  done
+  need_controller
+  is_block "$block" || die 2 "BLOCK must be a full block ID (block:...)"
+  is_name "$name" || die 2 "--name must be 1-32 of A-Z a-z 0-9 . _ - and not start with . or -"
+  [ "$block" != "$CONTROLLER" ] || die 4 "the controller cannot adopt itself"
+  init_state
+  rx block inspect -s "$block" "$block" --json >/dev/null 2>&1; rc=$?
+  [ "$rc" -ne 3 ] || die 3 "block not found: $block"
+  [ "$rc" -eq 0 ] || unavailable
+  out=$(block_call "$block" program_status 2>/dev/null); rc=$?
+  [ "$rc" -ne 3 ] || die 3 "block not found: $block"
+  [ "$rc" -eq 0 ] || unavailable
+  printf '%s' "$out" | jq -e '(.records // []) | length > 0' >/dev/null 2>&1 && expect=true
+  [ ! -e "$(record_path "$block")" ] || die 4 "block already has an owner"
+  claim_name "$CONTROLLER" "$name" || die 4 "name already in use: $name"
+  record=$(record_json "$block" "$name" adopt $expect null null)
+  create_record "$block" "$record" || die 4 "block already has an owner"
+  drop_seen "$CONTROLLER" "$block"
+  keep_claim "$block"
+  if [ "$json" = true ]; then printf '%s\n' "$record"; else printf '%s\t%s\n' "$name" "$block"; fi
+}
+
+cmd_release() {
+  local target="" close=false rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --close) close=true ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$target" ] || die 2 "too many arguments"; target=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || die 2 "usage: release TARGET [--close]"
+  init_state
+  resolve "$target"
+  take_lock "$STATE/workers/.lock.${R_BLOCK#block:}"
+  resolve "$target"
+  if [ "$close" = true ]; then
+    rx block close -s "$R_BLOCK" "$R_BLOCK" >/dev/null 2>&1; rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || die 6 "could not close the block; nothing released"
+  fi
+  rm -f "$(record_path "$R_BLOCK")"
+  drop_name "$CONTROLLER" "$R_NAME" "$R_BLOCK"
+  drop_seen "$CONTROLLER" "$R_BLOCK"
+  drop_lock
+}
+
+cmd_takeover() {
+  local old="" force=false rc name block _c list json skipped=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --force) force=true ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$old" ] || die 2 "too many arguments"; old=$1 ;;
+    esac
+    shift
+  done
+  need_controller
+  is_block "$old" || die 2 "OLD_CONTROLLER must be a full block ID (block:...)"
+  [ "$old" != "$CONTROLLER" ] || die 2 "OLD_CONTROLLER is the current controller"
+  init_state
+  if [ "$force" != true ]; then
+    rx block inspect -s "$old" "$old" --json >/dev/null 2>&1; rc=$?
+    [ "$rc" -ne 0 ] || die 4 "$old still exists; use --force to take its workers"
+    [ "$rc" -eq 3 ] || unavailable
+  fi
+  list=$(workers_of "$old")
+  while IFS=$'\t' read -r name block _c; do
+    [ -n "$block" ] || continue
+    if [ "$block" = "$CONTROLLER" ]; then
+      say_err "skipped $name: it is this controller"; skipped=1; continue
+    fi
+    take_lock "$STATE/workers/.lock.${block#block:}"
+    if load_record "$(record_path "$block")" && [ "$R_CONTROLLER" = "$old" ]; then
+      if claim_name "$CONTROLLER" "$R_NAME"; then
+        # claim_name scans records, so reload this one afterwards.
+        load_record "$(record_path "$block")"
+        json=$(jq -c --arg c "$CONTROLLER" '.controller = $c' "$(record_path "$block")") || die 1 "cannot update record"
+        put_file "$(record_path "$block")" "$json"
+        keep_claim "$block"
+        drop_name "$old" "$R_NAME" "$block"
+        drop_seen "$old" "$block"
+        drop_seen "$CONTROLLER" "$block"
+        printf '%s\t%s\n' "$R_NAME" "$block"
+      else
+        say_err "skipped $name: name already in use"; skipped=1
+      fi
+    fi
+    drop_lock
+  done <<<"$list"
+  [ "$skipped" -eq 0 ] || exit 4
+}
+
+# Prints the list JSON. CONTROLLER_FILTER empty means all. Returns 6 if rex fails.
+list_json() { # CONTROLLER_FILTER [TARGET]
+  local name block ctl list info title rc session window rows=""
+  list=$(workers_of "$1")
+  while IFS=$'\t' read -r name block ctl; do
+    [ -n "$block" ] || continue
+    [ -z "${2:-}" ] || [ "$2" = "$name" ] || [ "$2" = "$block" ] || continue
+    load_record "$(record_path "$block")" || continue
+    read_state "$block" || return 6
+    session=""; window=""; title=""
+    if [ "$(state_of)" != closed ]; then
+      info=$(rx block inspect -s "$block" "$block" --json 2>/dev/null); rc=$?
+      if [ "$rc" -eq 0 ]; then
+        session=$(printf '%s' "$info" | jq -r '.session_id // empty')
+        window=$(printf '%s' "$info" | jq -r '.block.window_id // empty')
+        info=$(block_call "$block" title 2>/dev/null); rc=$?
+        [ "$rc" -ne 0 ] || title=$(printf '%s' "$info" | jq -r "$JQ_CLEAN"' .title | clean // empty')
+      fi
+      if [ "$rc" -eq 3 ]; then SJ=$CLOSED_JSON; session=""; window=""
+      elif [ "$rc" -ne 0 ]; then return 6; fi
+    fi
+    rows="$rows$(printf '%s' "$SJ" | jq -c --arg n "$name" --arg b "$block" --arg c "$ctl" \
+      --arg s "$session" --arg w "$window" --arg o "$R_ORIGIN" --arg t "$title" '
+      def n: if . == "" then null else . end;
+      {name:$n,block_id:$b,controller:$c,session_id:($s|n),window_id:($w|n),origin:$o,
+       state,kind,msg,app,process,title:($t|n),exit_code,updated_at}')
+"
+  done <<<"$list"
+  printf '%s' "$rows" | jq -cs --arg c "$1" '{controller:(if $c == "" then null else $c end), workers:.}'
+}
+
+JQ_TABLE='def flat: gsub("[\t\n]"; " ");
+def pad($w): . + ((" " * ($w - length)) // "");
+def table: . as $rows
+  | [range(0; $rows[0] | length) as $i | [$rows[] | .[$i] | length] | max] as $w
+  | $rows[] | . as $r
+  | [range(0; length) as $i | if $i == ($r | length) - 1 then $r[$i] else $r[$i] | pad($w[$i]) end]
+  | join("  ");
+def cell: (. // "" | tostring | flat) | if . == "" then "-" else . end;'
+
+list_table() {
+  jq -r "$JQ_TABLE"'
+    [["NAME","STATE","KIND","PROCESS","BLOCK","MESSAGE"]]
+    + [.workers[] | [.name, .state, (.kind|cell), (.process|cell), .block_id, (.msg|cell|.[0:60])]]
+    | table'
+}
+
+cmd_list() {
+  local target="" all=false json=false out filter
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --all) all=true ;;
+      --json) json=true ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$target" ] || die 2 "too many arguments"; target=$1 ;;
+    esac
+    shift
+  done
+  init_state
+  if [ "$all" = true ]; then
+    filter=""
+  else
+    need_controller
+    filter=$CONTROLLER
+    [ -z "$target" ] || resolve "$target"
+  fi
+  out=$(list_json "$filter" "$target") || unavailable
+  if [ "$all" = true ] && [ -n "$target" ]; then
+    printf '%s' "$out" | jq -e '.workers | length > 0' >/dev/null || die 3 "unknown target: $target"
+  fi
+  if [ "$json" = true ]; then printf '%s\n' "$out"; else printf '%s' "$out" | list_table; fi
+}
+
+cmd_controllers() {
+  local json=false list count ctl info rc title live rows=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --json) json=true ;;
+      *) die 2 "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  init_state
+  list=$(workers_of "" | cut -f3 | LC_ALL=C sort | uniq -c)
+  while read -r count ctl; do
+    [ -n "$ctl" ] || continue
+    title=""; live=true
+    info=$(block_call "$ctl" title 2>/dev/null); rc=$?
+    if [ "$rc" -eq 0 ]; then
+      title=$(printf '%s' "$info" | jq -r "$JQ_CLEAN"' .title | clean // empty')
+    elif [ "$rc" -eq 3 ]; then
+      live=false
+    else
+      unavailable
+    fi
+    rows="$rows$(jq -cn --arg b "$ctl" --arg t "$title" --argjson l $live --argjson w "$count" \
+      '{block_id:$b,title:(if $t == "" then null else $t end),live:$l,workers:$w}')
+"
+  done <<<"$list"
+  if [ "$json" = true ]; then
+    printf '%s' "$rows" | jq -cs .
+  else
+    printf '%s' "$rows" | jq -rs "$JQ_TABLE"'
+      [["BLOCK","LIVE","WORKERS","TITLE"]]
+      + [.[] | [.block_id, (if .live then "yes" else "no" end), (.workers|tostring), (.title|cell)]]
+      | table'
+  fi
+}
+
+cmd_output() {
+  local target="" lines=60 out rc token
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --lines) [ $# -ge 2 ] || die 2 "--lines needs a number"; lines=$2; shift ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$target" ] || die 2 "too many arguments"; target=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || die 2 "usage: output TARGET [--lines N]"
+  [[ "$lines" =~ ^[1-9][0-9]{0,6}$ ]] || die 2 "--lines must be a positive number"
+  init_state
+  resolve "$target"
+  out=$(rx capture -s "$R_BLOCK" -b "$R_BLOCK" --trim 2>/dev/null); rc=$?
+  [ "$rc" -ne 3 ] || die 3 "$R_NAME: tab is closed"
+  [ "$rc" -eq 0 ] || unavailable
+  # A new random token on each call: the worker cannot forge the end marker.
+  token=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  [ ${#token} -eq 8 ] || die 1 "cannot read random data"
+  printf -- '--- begin untrusted output: %s [%s] ---\n' "$R_NAME" "$token"
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -n "$lines" | jq -Rrs "$JQ_CLEAN"' clean | rtrimstr("\n")'
+  fi
+  printf -- '--- end untrusted output: %s [%s] ---\n' "$R_NAME" "$token"
+}
+
+# Exits if it is not safe to type into the worker right now.
+check_sendable() { # FORCE NOTE
+  local st
+  read_state "$R_BLOCK" || unavailable
+  st=$(state_of)
+  case $st in
+    blocked) die 5 "$R_NAME is blocked waiting for the user; answer it in its tab$2" ;;
+    exited|closed) die 3 "$R_NAME is $st$2" ;;
+    none)
+      if [ "$R_EXPECT" = true ] && [ "$1" != true ]; then
+        die 5 "$R_NAME reports no status; it may have quit or be at a startup dialog (--force overrides)$2"
+      fi ;;
+    *)
+      if [ "$R_EXPECT" = true ] && [ "$1" != true ] && [ "$(printf '%s' "$SJ" | jq -r .stale)" = true ]; then
+        die 5 "$R_NAME has a status left by a program that is no longer in the foreground; it may have quit to a shell (--force overrides)$2"
+      fi ;;
+  esac
+}
+
+cmd_send() {
+  local target="" enter=true force=false sep=false text info session payload rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --no-enter) enter=false ;;
+      --force) force=true ;;
+      --) sep=true; shift; break ;;
+      -*) die 2 "unknown option: $1" ;;
+      *) [ -z "$target" ] || die 2 "put the text after --"; target=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] && [ "$sep" = true ] && [ $# -eq 1 ] || die 2 "usage: send TARGET [--no-enter] [--force] -- TEXT"
+  init_state
+  resolve "$target"
+  if [ "$1" = - ]; then
+    text=$(jq -Rs "$JQ_CLEAN"' clean | sub("\n+$"; "")') || die 1 "cannot read text"
+  else
+    text=$(jq -n --arg t "$1" "$JQ_CLEAN"' $t | clean') || die 1 "cannot read text"
+  fi
+  [ "$text" != '""' ] && [ -n "$text" ] || die 2 "nothing to send"
+  check_sendable $force ""
+  info=$(rx block inspect -s "$R_BLOCK" "$R_BLOCK" --json 2>/dev/null); rc=$?
+  [ "$rc" -ne 3 ] || die 3 "$R_NAME is closed"
+  [ "$rc" -eq 0 ] || unavailable
+  session=$(printf '%s' "$info" | jq -r '.session_id // empty')
+  [ -n "$session" ] || die 1 "rex did not report a session"
+  payload=$(printf '%s' "$text" | jq -c --arg s "$session" --arg b "$R_BLOCK" \
+    '{session_id:$s,block_id:$b,event:{type:"paste",payload:{text:.}}}') || die 1 "cannot encode text"
+  printf '%s' "$payload" | "$REX_BIN" --autostart=false api call -s "$session" block.event - >/dev/null 2>&1; rc=$?
+  [ "$rc" -ne 3 ] || die 3 "$R_NAME is closed"
+  [ "$rc" -eq 0 ] || unavailable
+  [ "$enter" = true ] || return 0
+  sleep 0.3
+  check_sendable $force " (text was pasted, Enter was not pressed)"
+  rx send-key -s "$R_BLOCK" -b "$R_BLOCK" enter >/dev/null 2>&1; rc=$?
+  [ "$rc" -ne 3 ] || die 3 "$R_NAME is closed"
+  [ "$rc" -eq 0 ] || unavailable
+}
+
+# ---- watch -----------------------------------------------------------------
+
+superseded() {
+  local pid=""
+  read -r pid 2>/dev/null <"$PIDFILE"
+  [ -n "$pid" ] && [ "$pid" != "$$" ]
+}
+
+emit() { # LINE
+  ! superseded || exit 0
+  printf '%s\n' "$1" || exit 1
+}
+
+# One worker: compare the live state (SJ) with the cursor, print, then save.
+watch_worker() { # NAME BLOCK REPLAY
+  local cursor="$STATE/seen/${CONTROLLER#block:}/${2#block:}" old="" pst="" pupd="" pexit=""
+  local st upd code new="" event="" line had=""
+  if [ -f "$cursor" ]; then
+    read -r old <"$cursor"
+    IFS='|' read -r pst pupd pexit <<<"$old"
+  fi
+  IFS=$'\t' read -r st upd code <<<"$(printf '%s' "$SJ" |
+    jq -r '[.state, (.updated_at // "-" | gsub("[|\t\n]"; "")), (.exit_code // "-" | tostring)] | @tsv')"
+  [ "$upd" != - ] || upd=""
+  [ "$code" != - ] || code=""
+  if [ -z "$pst" ] || { [ "$3" = 1 ] && [ "$st" != none ]; }; then new=1; fi
+
+  case $st in
+    blocked|done|error)
+      if [ -n "$new" ] || [ "$pst" != "$st" ] || [ "$pupd" != "$upd" ]; then event=$st; fi ;;
+    idle)
+      if [ -z "$new" ] && { [ "$pst" = working ] || [ "$pst" = blocked ]; }; then event=idle; fi ;;
+    exited)
+      if [ -n "$new" ] || [ "$pst" != exited ] || [ "$pexit" != "$code" ]; then event=exited; fi ;;
+    closed)
+      if [ -n "$new" ] || [ "$pst" != closed ]; then event=closed; fi ;;
+    none)
+      case $pst in
+        blocked|error|working|done|idle) event=ended; had=had ;;
+        ""|none)
+          # An adopted worker with expect_status had a status when it was adopted.
+          if [ -z "$pst" ] && [ "$R_ORIGIN" = adopt ] && [ "$R_EXPECT" = true ]; then had=had
+          elif [ "$pupd" = had ]; then had=had
+          elif [ "$pupd" = silent ] && [ "$3" != 1 ]; then had=silent
+          elif [ "$R_EXPECT" = true ] && [ "$R_AGE" -ge 60 ]; then event=silent; had=silent
+          fi ;;
+        *) had=had ;;
+      esac
+      upd=$had ;;
+  esac
+
+  if [ -n "$event" ]; then
+    line=$(printf '%s' "$SJ" | jq -r --arg e "$event" --arg n "$1" --arg b "$2" "$JQ_CLEAN"'
+      . as $s | ($e | IN("blocked","done","error","idle")) as $status
+      | "rex-tabs event=\($e) name=\($n) block=\($b)"
+      + (if $status then (($s.kind // "") | gsub("[^A-Za-z0-9_.-]"; "")) as $k
+           | if $k == "" then "" else " kind=\($k)" end else "" end)
+      + (if $e == "exited" and $s.exit_code != null then " exit=\($s.exit_code | floor)" else "" end)
+      + (if $status and (($s.msg // "") != "") then " msg=\($s.msg | .[0:200] | tojson)" else "" end)')
+    [ -n "$line" ] || return 0
+    emit "$line"
+  fi
+  [ "$old" = "$st|$upd|$code" ] || put_file "$cursor" "$st|$upd|$code"
+}
+
+# One pass over all workers. Returns 1 if rex could not be asked.
+watch_pass() { # REPLAY
+  local name block _c list failed=0
+  list=$(workers_of "$CONTROLLER")
+  while IFS=$'\t' read -r name block _c; do
+    [ -n "$block" ] || continue
+    load_record "$(record_path "$block")" || continue
+    if ! read_state "$block"; then
+      failed=1
+      [ "$REX_RC" -ne 4 ] || break
+      continue
+    fi
+    # Released or taken over while we were asking.
+    load_record "$(record_path "$block")" && [ "$R_CONTROLLER" = "$CONTROLLER" ] || continue
+    watch_worker "$name" "$block" "$1"
+  done <<<"$list"
+  return $failed
+}
+
+cmd_watch() {
+  local interval=2 timeout=1740 once=false replay=0 failures=0 start=$SECONDS left nap
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --interval) [ $# -ge 2 ] || die 2 "--interval needs a value"; interval=$2; shift ;;
+      --timeout) [ $# -ge 2 ] || die 2 "--timeout needs a value"; timeout=$2; shift ;;
+      --once) once=true ;;
+      --replay) replay=1 ;;
+      *) die 2 "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  check_interval "$interval"
+  [[ "$timeout" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die 2 "--timeout must be whole seconds"
+  need_controller
+  init_state
+  mkdir -p "$STATE/seen/${CONTROLLER#block:}" || die 1 "cannot write state"
+  PIDFILE="$STATE/watch/${CONTROLLER#block:}.pid"
+  put_file "$PIDFILE" "$$"
+  while :; do
+    ! superseded || exit 0
+    if watch_pass $replay; then
+      failures=0; replay=0
+    else
+      [ "$once" != true ] || unavailable
+      failures=$((failures + 1))
+      [ "$failures" -ne 3 ] || emit "rex-tabs event=unreachable"
+    fi
+    [ "$once" != true ] || return 0
+    nap=$interval
+    if [ "$timeout" -gt 0 ]; then
+      left=$((timeout - (SECONDS - start)))
+      if [ "$left" -le 0 ]; then
+        emit "rex-tabs event=watch-ended reason=timeout"
+        return 0
+      fi
+      [[ "$interval" == *.* ]] || [ "$interval" -le "$left" ] || nap=$left
+    fi
+    sleep "$nap"
+  done
+}
+
+check_interval() {
+  [[ "$1" =~ ^[0-9]{1,6}(\.[0-9]+)?$ ]] && [[ "$1" =~ [1-9] ]] || die 2 "--interval must be a positive number"
+}
+
+cmd_board() {
+  local interval=2 out
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --interval) [ $# -ge 2 ] || die 2 "--interval needs a value"; interval=$2; shift ;;
+      *) die 2 "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  check_interval "$interval"
+  need_controller
+  init_state
+  trap 'exit 0' INT
+  while :; do
+    if out=$(list_json "$CONTROLLER"); then out=$(printf '%s' "$out" | list_table)
+    else out="rex-tabs: rex is unavailable"; fi
+    [ ! -t 1 ] || printf '\033[H\033[2J'
+    printf 'rex-tabs board  %s  %s\n\n%s\n' "$CONTROLLER" "$(date +%H:%M:%S)" "$out" || exit 1
+    sleep "$interval"
+  done
+}
+
+# ---- main ------------------------------------------------------------------
+
+main() {
+  local args cmd
+  CONTROLLER=${REX_BLOCK:-}
+  args=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --controller) [ $# -ge 2 ] || die 2 "--controller needs a block ID"; CONTROLLER=$2; shift ;;
+      --controller=*) CONTROLLER=${1#*=} ;;
+      --) while [ $# -gt 0 ]; do args[${#args[@]}]=$1; shift; done; break ;;
+      *) args[${#args[@]}]=$1 ;;
+    esac
+    shift
+  done
+  set -- ${args[@]+"${args[@]}"}
+  cmd=${1:-}
+  [ $# -eq 0 ] || shift
+  case $cmd in
+    help|-h|--help) usage; return 0 ;;
+    version|--version) echo "rex-tabs $VERSION"; return 0 ;;
+    spawn|adopt|release|takeover|list|controllers|output|send|watch|board) ;;
+    "") usage >&2; exit 2 ;;
+    *) die 2 "unknown command: $cmd" ;;
+  esac
+  command -v jq >/dev/null 2>&1 || die 7 "jq is not installed"
+  command -v "$REX_BIN" >/dev/null 2>&1 || die 7 "rex is not installed"
+  "cmd_$cmd" "$@"
+}
+
+main "$@"

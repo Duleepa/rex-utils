@@ -17,7 +17,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      # v6.0.3 or later: this repository uses SHA-256 object names.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Tests
         run: /bin/bash tests/run.sh
 
@@ -25,7 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      # v6.0.3 or later: this repository uses SHA-256 object names.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install luac and shellcheck
         run: sudo apt-get update && sudo apt-get install -y lua5.1 shellcheck
       - name: shellcheck

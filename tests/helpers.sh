@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared setup and assertions. Source it; do not run it.
 set -u
 

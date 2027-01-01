@@ -8,6 +8,16 @@ Utilities for [Rex](https://www.superlogical.com/rex/docs), the terminal multipl
 
 It is useful when you run several coding agents or long jobs side by side and want one place to ask "what is everyone doing?". It works with any program. A Claude Code skill is included.
 
+The Rex tab list shows who is who. The controller's tab is marked `◆`, and its workers sit below it, marked `↳`:
+
+```
+◆ Controller · photo site
+↳ dependencies
+↳ prior-art
+```
+
+Releasing a worker puts its tab's name back, and a tab you rename yourself keeps your name. `rex-tabs marks off` turns all of this off. [Details](docs/cli.md#tab-marks).
+
 It has three parts:
 
 - A command line tool, `bin/rex-tabs` (Bash and jq).
@@ -103,10 +113,11 @@ You can also bring an existing tab under control with `rex-tabs adopt BLOCK --na
 ./uninstall.sh
 ```
 
-This removes only installed files you have not changed, and the block it added to `init.lua`. Worker records stay unless you pass `--purge-state`. Worker tabs are not closed.
+This removes tab marks (with Rex running), then only installed files you have not changed, and the block it added to `init.lua`. Worker records stay unless you pass `--purge-state`. Worker tabs are not closed.
 
 ## Limits
 
+- Tab marks use the tab's name; Rex does not let a script set a tab's icon or colour. They are updated when you spawn, adopt, release or take over, not when you close or drag a tab.
 - No sidebar or panel. The picker is a snapshot taken when you open it; the board is the live view.
 - Status comes from what each program reports to Rex. A program that reports nothing shows `none` until it exits.
 - `watch` polls. A state that still holds is not missed, but one that came and went while nothing was watching can be.

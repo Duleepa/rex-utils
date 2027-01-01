@@ -38,7 +38,7 @@ add_block() { # BLOCK
   d=$(dir_of "$1")
   mkdir -p "$d"
   echo "session:s1" >"$d/session"
-  echo "window:w1" >"$d/window"
+  echo "window:${1#block:}" >"$d/window"
   echo "a title" >"$d/title"
   echo '{"last_exit":null,"child":{"name":"fake","argv0":"fake"}}' >"$d/process.json"
   echo '{"records":[]}' >"$d/status.json"

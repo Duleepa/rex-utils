@@ -3,6 +3,11 @@
 #   $FAKE_REX_DIR/log      one line per call
 #   $FAKE_REX_DIR/down     present: the server is unreachable (exit 4)
 #   $FAKE_REX_DIR/on_paste sourced after a paste, with $B set to the block directory
+#   $FAKE_REX_DIR/fail-CMD present: "window CMD" (ls, rename, move) fails with
+#                          the exit code in the file
+#   $FAKE_REX_DIR/slow     present: every window command takes that many seconds
+# Tabs: windows/<id>/label (absent: the automatic name) and order/<session>,
+# one window ID per line. A tab exists while a block is in it.
 # Like rex, a block is only found when -s names it or its session.
 set -u
 D=${FAKE_REX_DIR:?}
@@ -10,6 +15,7 @@ D=${FAKE_REX_DIR:?}
 
 [ "${1:-}" = --autostart=false ] || { echo "fake rex: missing --autostart=false" >&2; exit 99; }
 shift
+[ "${1:-}" != --timeout ] || shift 2
 [ ! -e "$D/down" ] || { echo "Error: no Rex server is running" >&2; exit 4; }
 
 notfound() { echo "Error: block target not found" >&2; exit 3; }
@@ -21,6 +27,7 @@ parse() {
       -s) session=$2; shift ;;
       -b) block=$2; shift ;;
       -c) cwd=$2; shift ;;
+      --after) after=$2; shift ;;
       --json|--trim|--keep-open) ;;
       --focus=*) focus=${1#*=} ;;
       --) shift; rest=("$@"); return ;;
@@ -37,7 +44,79 @@ find_block() {
   [ "$session" = "$1" ] || [ "$session" = "$(cat "$B/session")" ] || notfound
 }
 
+# The windows of session $1, in order.
+windows_of() {
+  local b w live=""
+  for b in "$D"/blocks/*; do
+    [ -d "$b" ] && [ "$(cat "$b/session")" = "$1" ] || continue
+    live="$live $(cat "$b/window")"
+  done
+  {
+    cat "$D/order/$1" 2>/dev/null
+    for w in $live; do echo "$w"; done
+  } | awk -v live="$live" 'BEGIN { split(live, a); for (i in a) ok[a[i]] = 1 } ok[$0] && !seen[$0]++'
+}
+
+label_of() {
+  cat "$D/windows/$1/label" 2>/dev/null || { local w=$1; printf 'Window %s\n' "${w: -8}"; }
+}
+
+set_label() { # WINDOW LABEL ("" restores the automatic name)
+  local l
+  l=$(printf '%s' "$2" | sed 's/^ *//; s/ *$//')
+  mkdir -p "$D/windows/$1"
+  if [ -z "$l" ]; then rm -f "$D/windows/$1/label"; else printf '%s\n' "$l" >"$D/windows/$1/label"; fi
+}
+
+# -s names a session, or a block in it.
+resolve_session() {
+  case $session in
+    session:*) [ -n "$(windows_of "$session")" ] || notfound ;;
+    *) [ -d "$D/blocks/${session#block:}" ] || notfound
+       session=$(cat "$D/blocks/${session#block:}/session") ;;
+  esac
+}
+
+injected() {
+  [ ! -f "$D/slow" ] || sleep "$(cat "$D/slow")"
+  [ ! -f "$D/fail-$1" ] || { echo "Error: injected failure" >&2; exit "$(cat "$D/fail-$1")"; }
+}
+
 case "$1 ${2:-}" in
+  "ls --json")
+    for b in "$D"/blocks/*; do [ -d "$b" ] && cat "$b/session"; done | sort -u |
+      jq -R '{session_id:.}' | jq -s '{sessions:.}' ;;
+  "window ls")
+    shift 2; parse "$@"
+    injected ls
+    resolve_session
+    for w in $(windows_of "$session"); do
+      blocks=""
+      for b in "$D"/blocks/*; do
+        [ -d "$b" ] && [ "$(cat "$b/window")" = "$w" ] || continue
+        blocks="$blocks block:${b##*/}"
+      done
+      jq -n --arg w "$w" --arg l "$(label_of "$w")" --arg b "$blocks" \
+        '{window_id:$w, label:$l, layers:[{blocks:($b | split(" ") | map(select(. != "") | {block_id:.}))}]}'
+    done | jq -s --arg s "$session" '{session_id:$s, windows:.}' ;;
+  "window rename")
+    shift 2; rest=()
+    parse "$@"
+    injected rename
+    resolve_session
+    windows_of "$session" | grep -qx "${args[0]}" || notfound
+    set_label "${args[0]}" "${rest[0]-}" ;;
+  "window move")
+    shift 2; after=""
+    parse "$@"
+    injected move
+    resolve_session
+    w=${args[0]}
+    order=$(windows_of "$session")
+    printf '%s\n' "$order" | grep -qx "$w" && printf '%s\n' "$order" | grep -qx "$after" || notfound
+    mkdir -p "$D/order"
+    printf '%s\n' "$order" | awk -v w="$w" -v a="$after" '$0 == w { next } { print } $0 == a { print w }' \
+      >"$D/order/$session" ;;
   "window new")
     shift 2; cwd="" focus=true rest=()
     parse "$@"
@@ -50,7 +129,12 @@ case "$1 ${2:-}" in
     B="$D/blocks/$id"
     echo "session:s1" >"$B/session"
     echo "window:w-$n" >"$B/window"
-    echo '{"last_exit":null,"child":{"name":"fake","argv0":"fake"}}' >"$B/process.json"
+    jq -cn --arg d "$cwd" '{last_exit:null, child:{name:"fake", argv0:"fake", cwd:$d}}' >"$B/process.json"
+    mkdir -p "$D/order"
+    windows_of session:s1 | grep -vx "window:w-$n" >"$D/order/.new"
+    echo "window:w-$n" >>"$D/order/.new"
+    mv "$D/order/.new" "$D/order/session:s1"
+    set_label "window:w-$n" "${args[0]}"
     echo '{"records":[]}' >"$B/status.json"
     echo "${args[0]}" >"$B/title"
     echo "$cwd" >"$B/cwd"

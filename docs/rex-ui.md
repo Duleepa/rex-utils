@@ -44,6 +44,14 @@ To bind a key, add a line to `init.lua` after the `require`. Pick any free key:
 rex.bind("ctrl+shift+j", "rex_tabs_jump")
 ```
 
+## Tab marks
+
+The tab list shows roles (`◆` controller, `↳` worker); see
+[Command reference](cli.md#tab-marks). The CLI does this, so adopting from the
+palette marks tabs too. `rex-tabs marks off` turns it off for the actions as
+well, as long as they use the same state directory. The actions cannot set a
+tab's icon or colour.
+
 ## Limits
 
 - **No sidebar or panel.** Rex documents no API for adding one, so the live view
@@ -105,6 +113,9 @@ rex-tabs spawn demo -- sh
 - [ ] With no workers anywhere, Adopt This Tab offers the other panes of the
       session, not the focused one, and adopting into one works.
 - [ ] Closing either adopt prompt adopts nothing and shows no error.
+- [ ] The tab list shows `◆` on the controller and `↳ demo` directly below it.
+- [ ] Release a worker whose tab, and a controller whose tab, had no name: the
+      app shows the automatic title again.
 - [ ] Open Board splits the focused pane and the table refreshes. Ctrl-C ends it.
 - [ ] Move the worker to another session, then Jump to Worker: the app switches
       to that session.

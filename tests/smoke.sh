@@ -24,7 +24,11 @@ export REX_TABS_STATE="$T/state"
 # neither may point into the test session. rex-tabs gets --controller instead.
 unset REX_SESSION
 SESSION=""
+OTHER=""
 cleanup() {
+  if [ -n "$OTHER" ] && ! rx kill "$OTHER" >/dev/null 2>&1; then
+    echo "smoke: could not end $OTHER; end it with: rex kill $OTHER" >&2
+  fi
   if [ -n "$SESSION" ] && ! rx kill "$SESSION" >/dev/null 2>&1; then
     echo "smoke: could not end $SESSION; end it with: rex kill $SESSION" >&2
   fi
@@ -291,6 +295,103 @@ else
   fail "board split"
 fi
 run release t --close
+
+# ---- tab marks ---------------------------------------------------------------------
+
+rx block close -s "$board" "$board" >/dev/null 2>&1
+tabs_of() { rx window ls -s "$1" --json; }
+win() { rx block inspect -s "$1" "$1" --json | jq -r .block.window_id; }
+label() { tabs_of "$1" | jq -r --arg w "$(win "$1")" '.windows[] | select(.window_id == $w) | .label'; }
+auto() { local w; w=$(win "$1"); printf 'Window %s' "${w: -8}"; }
+order() { tabs_of "$C1" | jq -r '[.windows[].label] | join("|")'; }
+active() { tabs_of "$C1" | jq -r .active_window_id; }
+unnamed() { rx window new -s "$C1" -c "$T" --focus=false --json -- sleep 600 | jq -er '.block_ids[0]'; }
+dir=${T##*/}
+short="◆ Controller · $dir"
+before=$(active)
+
+eq "$(label "$C1")" "$(auto "$C1")" "every release so far left the controller automatic"
+bystander=$(new_tab bystander sleep 600) || die "cannot open a tab"
+run spawn m1 -- sleep 300
+eq "$RC:$ERR" "0:" "spawn m1"
+M1=${OUT#*	}
+eq "$(label "$C1")" "$short" "controller mark, named after its directory"
+eq "$(label "$M1")" "↳ m1" "worker mark"
+run spawn m2 -- sleep 300
+M2=${OUT#*	}
+eq "$(order)" "$short|↳ m1|↳ m2|bystander" "workers below the controller, in order"
+eq "$(active)" "$before" "moving tabs did not change the focused tab"
+
+N=$(unnamed) || die "cannot open a tab"
+run adopt "$N" --name plain
+eq "$(label "$N")" "↳ plain" "adopted tab marked"
+run release plain
+eq "$(label "$N")" "$(auto "$N")" "adopted tab back to its automatic name"
+rx window rename -s "$N" "$(win "$N")" "my notes" >/dev/null
+run adopt "$N" --name notes
+eq "$(order)" "$short|↳ m1|↳ m2|↳ notes|bystander" "adopted tab moved into place"
+run release notes
+eq "$(label "$N")" "my notes" "adopted tab gets its name back"
+
+rx window rename -s "$M1" "$(win "$M1")" "mine" >/dev/null
+run spawn leaf --controller "$M2" -- sleep 300
+eq "$(label "$M1")" "mine" "a renamed tab is left alone"
+eq "$(label "$M2")" "↳ ◆ m2" "both roles"
+eq "$(order)" "$short|mine|↳ ◆ m2|↳ leaf|my notes|bystander" "nested order"
+run release leaf --controller "$M2" --close
+eq "$(label "$M2")" "↳ m2" "controller role ends"
+run release m1
+eq "$(label "$M1")" "mine" "release keeps the user's name"
+
+# A tab with two panes, one of them a worker.
+P=$(rx split -s "$N" -b "$N" --split=right --focus=false --json -- sleep 600 | jq -er '.block_ids[0]') || die "cannot split"
+run adopt "$P" --name pane
+eq "$(label "$N")" "↳ pane" "a pane marks its tab"
+run release pane --close
+eq "$(label "$N")" "my notes" "restored after the pane closed"
+
+# A worker in another session is marked where it is.
+created=$(rx new "rex-tabs-smoke-other-$$" -c "$T" --window elsewhere --json -- sleep 600) || die "cannot create a session"
+OTHER=$(printf '%s' "$created" | jq -er .session_id) || die "no session ID"
+F=$(printf '%s' "$created" | jq -er '.initial_windows[0].block_ids[0]') || die "no block ID"
+run adopt "$F" --name far
+eq "$(label "$F")" "↳ far" "marked in another session"
+eq "$(tabs_of "$F" | jq '.windows | length')" 1 "not moved to the controller's session"
+
+run marks off
+eq "$RC" 0 "marks off ($ERR)"
+eq "$(label "$C1")|$(label "$M2")|$(label "$F")" "$(auto "$C1")|m2|elsewhere" "off puts the names back"
+run spawn m3 -- sleep 300
+M3=${OUT#*	}
+eq "$(label "$M3")|$(label "$C1")" "m3|$(auto "$C1")" "off: no marks"
+run marks on
+eq "$RC" 0 "marks on ($ERR)"
+eq "$(label "$C1")|$(label "$M2")|$(label "$M3")|$(label "$F")" "$short|↳ m2|↳ m3|↳ far" "on reapplies them"
+eq "$(active)" "$before" "the focused tab never changed"
+
+run release m2 --close
+run release m3 --close
+run release far
+eq "$(label "$C1")" "$(auto "$C1")" "last release: controller automatic again"
+eq "$(label "$F")" "elsewhere" "restored across sessions"
+[ -e "$REX_TABS_STATE/tabs.json" ] && [ "$(jq '.tabs | length' "$REX_TABS_STATE/tabs.json")" != 0 ]
+eq $? 1 "no marked tabs left"
+
+# The names to put back are lost: our own marks are still not taken for names.
+run spawn m4 -- sleep 300
+M4=${OUT#*	}
+rm "$REX_TABS_STATE/tabs.json"
+run spawn m5 -- sleep 300
+M5=${OUT#*	}
+eq "$(label "$C1")|$(label "$M4")" "$short|↳ m4" "lost tabs.json: nothing doubled"
+rm "$REX_TABS_STATE/tabs.json"
+run release m4
+eq "$(label "$M4")" "m4" "lost tabs.json: release straight away"
+run release m5 --close
+# This controller's short name was only its directory; that is what comes back.
+eq "$(label "$C1")" "$dir" "lost tabs.json: the short name stays as the name"
+[ -e "$REX_TABS_STATE/tabs.json" ] && [ "$(jq '.tabs | length' "$REX_TABS_STATE/tabs.json")" != 0 ]
+eq $? 1 "lost tabs.json: no marked tabs left"
 
 printf 'smoke: %d passed, %d failed\n' "$PASSES" "$FAILS"
 [ "$FAILS" -eq 0 ]

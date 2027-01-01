@@ -19,7 +19,7 @@ Rex palette actions (Lua) -------^      |
 | `watch` polls and diffs against a saved cursor | Level-triggered: changes made while no watcher runs are still reported; no event parsing or per-session streams | `rex events` (no replay; exit codes lost if nobody listens) |
 | `spawn` uses `--keep-open` | Exit code and output stay readable after a crash (`process.last_exit`) | Wrapper script recording exit status |
 | Core is agent-neutral; only `skills/` knows about Claude | Works for any program | Claude hooks as the status source |
-| UI = palette actions, pickers, and a live board pane | The documented extension points | Custom sidebar/panel (no documented API); renaming tabs to show state (overwrites user labels; Rex already shows status dots) |
+| UI = palette actions, pickers, and a live board pane | The documented extension points | Custom sidebar/panel (no documented API); renaming tabs to show state (Rex already shows status dots). Tabs are renamed only to show roles, see 2.10 |
 
 ## 2. Contracts
 
@@ -57,6 +57,7 @@ rex-tabs output TARGET [--lines N]          # default 60
 rex-tabs send TARGET [--no-enter] [--force] -- TEXT      # TEXT "-" reads stdin
 rex-tabs watch [--interval SECS] [--timeout SECS] [--once] [--replay]
 rex-tabs board [--interval SECS]            # redraws `list` until Ctrl-C
+rex-tabs marks on|off|clear                 # tab marks, see 2.10
 rex-tabs help | version
 ```
 
@@ -75,6 +76,9 @@ $REX_TABS_STATE/
   names/<controller-uuid>/<NAME>        contains the worker block ID, or "pending"; created with set -C
   seen/<controller-uuid>/<worker-uuid>  watch cursor, one line: STATE|UPDATED_AT|EXIT_CODE
   watch/<controller-uuid>.pid           newest watcher's PID
+  tabs.json                             tab marks: order and names to restore (2.10)
+  tabs.lock/                            held while tabs are renamed or moved
+  marks-off                             present while marking is off
 ```
 
 ```json
@@ -179,6 +183,17 @@ Frontmatter `name: rex-tabs`; description triggers on questions about tabs, work
 - An existing destination that is neither identical nor as recorded in the manifest is not touched: warn, exit 4 at the end. `--force` saves `<file>.bak` first.
 - `init.lua` changes only with `--init-lua`, or a yes at an interactive prompt: append a block between `-- >>> rex-tabs >>>` and `-- <<< rex-tabs <<<` containing `require("rex_tabs")`. Otherwise print the line. Never run `rex config reload`; print it.
 - Uninstall removes only unmodified manifest files and the marked block; state stays unless `--purge-state`.
+
+### 2.10 Tab marks
+
+User-visible behaviour: [Command reference](cli.md#tab-marks). Contract:
+
+- **One pass, from all records.** After `spawn`, `adopt`, `release` and `takeover` (and in `marks`), one function reads every record and the windows of every session (`rex ls`, then `rex window ls -s SESSION`), derives the label of each window, and applies the difference. No command renames on its own behalf, so records cannot fight over a tab. One lock (`tabs.lock`, stale after 60 s) serialises passes.
+- **Never part of the command.** The pass runs in a subshell with its output discarded and its status ignored, after the command's own work. Every call has `--timeout 2s`; no new call starts after 5 s; waiting for the lock is limited to 5 s. If any session cannot be listed, nothing changes.
+- **Order.** Moves use `rex window move -s SESSION WINDOW --after W`, only for the trees of the controllers named by the command, never across sessions and never with `--focus`.
+- **`tabs.json`:** `{"version":1,"order":[{"controller":..,"block":..}],"tabs":{WINDOW:{"original":..,"ctx":..,"set":..,"prev":..}}}`. `order` is the order workers were added. `original` is `null` for an automatic name (label `Window <last 8 of the window ID>`), which is restored by renaming to the empty string. `set` is the label last given; `prev` is the one before, written ahead of a rename so that a failed or interrupted one is retried. A label that is neither is the user's and is never replaced.
+- **No entry, marked label** (lost `tabs.json`, new window IDs): an entry is rebuilt when the tab's records, including ones the command has just removed or moved, account for the label: `◆ Controller[ · SHORT]` on a controller tab (`original` = `SHORT` or `null`), or a `↳` list of worker names including one of the tab's (`original` = its name if spawned, else `null`). It then follows the rules above. An unreadable `tabs.json` stops all renaming.
+- Worker records are unchanged (schema 1). Labels read from Rex are untrusted: control characters are stripped before they are stored.
 
 ## 3. Work parts
 

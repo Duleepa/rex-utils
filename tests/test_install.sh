@@ -214,6 +214,17 @@ check "failed clear: warns" has "$tmp/out" "marks clear"
 check "failed clear: original names kept" test -f "$state/tabs.json"
 check "failed clear: records purged" missing "$state/workers"
 
+# Without tabs.json the records are what identifies marked tabs.
+rm -rf "$state" "$tmp/marks.log" "$tmp/marks.fail"
+mkdir -p "$state/workers"; echo '{}' > "$state/workers/a.json"
+check "records only: install" status 0 install
+check "records only: uninstall" status 0 uninstall
+check "records only: marks cleared" test "$(cat "$tmp/marks.log")" = "$state marks clear"
+: > "$tmp/marks.fail"
+check "records only, failing: install" status 0 install
+check "records only, failing: purge" status 0 uninstall --purge-state
+check "records only, failing: records kept" test -f "$state/workers/a.json"
+
 check "rex was never called" missing "$tmp/rex.log"
 
 if [ "$fails" != 0 ]; then

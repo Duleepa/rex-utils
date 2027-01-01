@@ -209,6 +209,8 @@ Print usage or the version.
 - Marks are updated only by those four commands and `marks on`. A tab you close or drag elsewhere is not noticed until the next one.
 - Marks are cosmetic. A failure to rename or move never changes a command's output or exit code. Each rename or move has a time limit; a slow server can delay a command by about ten seconds at most, and the next command tries again.
 
+**Lost records of names.** The original names are kept in `tabs.json`. If it is lost, or Rex gives tabs new window IDs while keeping their names, a label that the worker records account for is still treated as a mark, so it is never doubled and is removed on release. That is `◆ Controller` or `◆ Controller · SHORT` on a controller's tab, and a `↳` label listing a worker in that tab. Such a label is treated as a mark even if you typed it yourself. The exact original may be lost: a controller gets `SHORT` back as its name (even if `SHORT` was only its directory) or the automatic name, a spawned worker gets its worker name, and an adopted worker gets the automatic name. Other tabs are never touched. A mark whose worker records are also gone has to be renamed by hand. So does the mark left on a shared tab when, with the names lost, `release --close` closes its only worker pane before the tab can be found.
+
 Rex names a tab nobody named `Window` followed by the end of its ID, and shows an automatic title for it. A tab you named exactly that cannot be told apart, and is treated as unnamed.
 
 ## States

@@ -48,10 +48,12 @@ sha() {
   fi
 }
 
-# Put tab names back while we still can. tabs.json lists what was changed.
+# Put tab names back while we still can. tabs.json lists what was changed; if it
+# is gone, the worker records still show which tabs carry a mark.
 root=$(cd "$(dirname "$0")" && pwd)
 marked=0
-if [ -f "$state/tabs.json" ]; then
+records=("$state"/workers/*.json)
+if [ -f "$state/tabs.json" ] || [ -f "${records[0]}" ]; then
   if REX_TABS_STATE=$state /bin/bash "$root/bin/rex-tabs" marks clear; then
     say "removed tab marks"
   else
@@ -115,10 +117,13 @@ fi
 if [ "$purge" = 1 ]; then
   if [ -d "$state" ]; then
     # Delete only what rex-tabs creates, in case REX_TABS_STATE is shared.
-    rm -rf "$state/workers" "$state/names" "$state/seen" "$state/watch" "$state/tabs.lock"
+    rm -rf "$state/names" "$state/seen" "$state/watch" "$state/tabs.lock"
     rm -f "$state/marks-off"
-    # The original tab names are still needed if some tabs are marked.
-    [ "$marked" = 1 ] || rm -f "$state/tabs.json"
+    # If tabs may still be marked, keep what is needed to put them back: the
+    # original names, or without them the worker records.
+    if [ "$marked" = 0 ]; then rm -rf "$state/workers" "$state/tabs.json"
+    elif [ -f "$state/tabs.json" ]; then rm -rf "$state/workers"
+    fi
     rmdir "$state" 2>/dev/null || warn "kept $state: it holds other files"
     say "purged state in $state"
   fi

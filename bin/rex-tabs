@@ -6,6 +6,7 @@ VERSION=0.1.0
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin"
 REX_BIN=${REX_TABS_REX:-rex}
 STATE=${REX_TABS_STATE:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/rex-tabs}
+DEPARTED=""   # records just removed or moved away, for the tab marks
 CLAIM=""      # name claim to undo if we exit early
 LOCK=""       # lock directory to remove on exit
 TMP=""        # temp file to remove on exit
@@ -260,6 +261,9 @@ resolve() {
 # original null means the tab had Rex's automatic name. set is the label we
 # last gave it (prev: the one before, while a rename is in flight). A tab whose
 # label is neither was renamed by the user and is left alone.
+# An entry can be lost while the label survives (tabs.json removed, window IDs
+# changed). A mark that the tab's records account for is then taken back as
+# ours, never as the user's name; see "recovered".
 
 JQ_PLAN="$JQ_CLEAN"'
 def tidy: (clean // "") | gsub("[\t\n]"; " ") | sub("^ +"; "") | sub(" +$"; "");
@@ -267,9 +271,30 @@ def cap($n): .[0:$n] | sub(" +$"; "");
 def placeholder($w): "Window " + $w[-8:];
 def names: reduce .[].name as $n ([]; if index([$n]) then . else . + [$n] end) | join(", ");
 
-($records | split("\n") | map(select(. != "") | split("\t")
-   | {block: .[0], controller: .[1], name: .[2], created: (.[3] // "")})
- | sort_by([.created, .block])) as $rs
+def parse: split("\n") | map(select(. != "") | split("\t")
+   | {block: .[0], controller: .[1], name: .[2], created: (.[3] // ""), origin: (.[4] // "")});
+
+# The entry for a label that is a mark we must have made, else null. $held are
+# the worker records of the tab, $boss says whether it is a controller tab.
+# The original cannot always be known: a controller gets its short name back,
+# a spawned worker its name, anything else the automatic name.
+def recovered($held; $boss):
+  . as $cur
+  | if $boss and $cur == "◆ Controller" then {original: null, ctx: "", set: $cur}
+    elif $boss and ($cur | startswith("◆ Controller · ")) then
+      ($cur | ltrimstr("◆ Controller · ")) as $short
+      | {original: $short, ctx: $short, set: $cur}
+    elif $cur | startswith("↳ ") then
+      ($cur | ltrimstr("↳ ") | ltrimstr("◆ ") | split(", ")) as $listed
+      | [$held[] | select(.name as $n | $listed | index([$n]))] as $known
+      | if ($known | length) > 0 and all($listed[]; test("^[A-Za-z0-9_][A-Za-z0-9._-]*$"))
+        then {original: ([$known[] | select(.origin == "spawn") | .name][0]), set: $cur}
+        else null end
+    else null end;
+
+($records | parse | sort_by([.created, .block])) as $rs
+# Records this command has just removed or changed: they still explain a mark.
+| ($departed | parse) as $gone
 | [($st.order // [])[] | . as $o
    | select(any($rs[]; .block == $o.block and .controller == $o.controller))] as $kept
 | ($kept + [$rs[] | {controller, block} | . as $p
@@ -281,10 +306,12 @@ def names: reduce .[].name as $n ([]; if index([$n]) then . else . + [$n] end) |
 | (reduce $wins[] as $x ({}; reduce $x.blocks[] as $b (.; .[$b] = $x.w))) as $of
 
 | [$wins[] | . as $x | $x.w as $w | $x.label as $cur
-   | ($st.tabs[$w] // null) as $e
    | [$recs[] | select($of[.block] == $w)] as $mine
    | [$mine[] | select($of[.controller] != $w)] as $ext
    | first(($recs[] | select($of[.controller] == $w) | .controller), null) as $ctl
+   | [($recs + $gone)[] | select($of[.block] == $w)] as $held
+   | any(($recs + $gone)[]; $of[.controller] == $w) as $boss
+   | ($st.tabs[$w] // ($cur | recovered($held; $boss))) as $e
    | ($cur == "" or $cur == placeholder($w)) as $auto
    | (if $e != null then $e.original elif $auto then null else ($cur | tidy) end) as $orig
    | (if $e != null and ($e | has("ctx")) then $e.ctx
@@ -377,10 +404,10 @@ sync_pass() { # MODE [CONTROLLER...]
   fi
   for f in "$STATE"/workers/*.json; do
     load_record "$f" || continue
-    records="$records$R_BLOCK	$R_CONTROLLER	$R_NAME	$R_CREATED
+    records="$records$R_BLOCK	$R_CONTROLLER	$R_NAME	$R_CREATED	$R_ORIGIN
 "
   done
-  [ -n "$records" ] || [ -f "$STATE/tabs.json" ] || return 0
+  [ -n "$records$DEPARTED" ] || [ -f "$STATE/tabs.json" ] || return 0
 
   sessions=$(mark_rx ls --json 2>/dev/null) || return 6
   sessions=$(printf '%s' "$sessions" | jq -r '.sessions[].session_id') || return 6
@@ -407,7 +434,7 @@ sync_pass() { # MODE [CONTROLLER...]
   fi
 
   scope=$(for ctl in "$@"; do printf '%s\n' "$ctl"; done | jq -Rsc 'split("\n") | map(select(. != ""))') || return 1
-  plan=$(jq -cn --arg records "$records" --argjson views "$views" --argjson st "$st" \
+  plan=$(jq -cn --arg records "$records" --arg departed "$DEPARTED" --argjson views "$views" --argjson st "$st" \
     --argjson cwds "$cwds" --argjson scope "$scope" --arg mode "$mode" "$JQ_PLAN") || return 1
 
   # Remember the originals before touching anything.
@@ -572,6 +599,7 @@ cmd_release() {
     rx block close -s "$R_BLOCK" "$R_BLOCK" >/dev/null 2>&1; rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || die 6 "could not close the block; nothing released"
   fi
+  DEPARTED="$R_BLOCK	$R_CONTROLLER	$R_NAME		$R_ORIGIN"
   rm -f "$(record_path "$R_BLOCK")"
   drop_name "$CONTROLLER" "$R_NAME" "$R_BLOCK"
   drop_seen "$CONTROLLER" "$R_BLOCK"
@@ -611,6 +639,8 @@ cmd_takeover() {
         load_record "$(record_path "$block")"
         json=$(jq -c --arg c "$CONTROLLER" '.controller = $c' "$(record_path "$block")") || die 1 "cannot update record"
         put_file "$(record_path "$block")" "$json"
+        DEPARTED="$DEPARTED$block	$old	$R_NAME		$R_ORIGIN
+"
         keep_claim "$block"
         drop_name "$old" "$R_NAME" "$block"
         drop_seen "$old" "$block"

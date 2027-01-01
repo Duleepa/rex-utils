@@ -377,5 +377,21 @@ eq "$(label "$F")" "elsewhere" "restored across sessions"
 [ -e "$REX_TABS_STATE/tabs.json" ] && [ "$(jq '.tabs | length' "$REX_TABS_STATE/tabs.json")" != 0 ]
 eq $? 1 "no marked tabs left"
 
+# The names to put back are lost: our own marks are still not taken for names.
+run spawn m4 -- sleep 300
+M4=${OUT#*	}
+rm "$REX_TABS_STATE/tabs.json"
+run spawn m5 -- sleep 300
+M5=${OUT#*	}
+eq "$(label "$C1")|$(label "$M4")" "$short|↳ m4" "lost tabs.json: nothing doubled"
+rm "$REX_TABS_STATE/tabs.json"
+run release m4
+eq "$(label "$M4")" "m4" "lost tabs.json: release straight away"
+run release m5 --close
+# This controller's short name was only its directory; that is what comes back.
+eq "$(label "$C1")" "$dir" "lost tabs.json: the short name stays as the name"
+[ -e "$REX_TABS_STATE/tabs.json" ] && [ "$(jq '.tabs | length' "$REX_TABS_STATE/tabs.json")" != 0 ]
+eq $? 1 "lost tabs.json: no marked tabs left"
+
 printf 'smoke: %d passed, %d failed\n' "$PASSES" "$FAILS"
 [ "$FAILS" -eq 0 ]

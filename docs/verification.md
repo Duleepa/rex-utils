@@ -19,8 +19,8 @@ Run on 2027-01-01.
 
 | Command | Result |
 |---|---|
-| `/bin/bash tests/run.sh` | all 6 test files passed (uses a fake rex) |
-| `/bin/bash tests/smoke.sh` | 104 passed, 0 failed, against the live server |
+| `/bin/bash tests/run.sh` | all 7 test files passed (uses a fake rex) |
+| `/bin/bash tests/smoke.sh` | 108 passed, 0 failed, against the live server |
 | `rex config check rex/rex_tabs.lua` | 4 actions, no errors |
 
 ## Seen on the live server
@@ -74,7 +74,8 @@ temporary state directories:
 - `tests/smoke.sh`: marks and order after `spawn` and `adopt`; old and automatic
   names restored by `release`; a renamed tab left alone; a tab that is both
   worker and controller; a worker pane in a shared tab; a worker in another
-  session marked and not moved; `marks off` and `on`.
+  session marked and not moved; `marks off` and `on`; with `tabs.json`
+  removed, marks not doubled and removed on release.
 - With two other sessions open, `spawn` and `release` took about 0.1 s
   without marks and 0.2 to 0.26 s with them.
 
@@ -133,6 +134,8 @@ not with `rex-tabs`.
 - `takeover` of marked tabs, nested ordering with more than two levels and
   failing or slow renames on the live server (fake rex only).
 - Whether window IDs, and so tab marks, survive a Rex server restart.
+- Recovery of marks after window IDs change (fake rex only; no server restart
+  was tried).
 - `shellcheck` on the tab mark changes (not installed here).
 - `uninstall.sh` removing real marks (its test uses a stand-in command).
 

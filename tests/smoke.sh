@@ -176,6 +176,31 @@ run send mute --force --no-enter -- x
 eq "$RC" 0 "send --force with no status ($ERR)"
 run release mute --close
 
+# ---- a one-off shell task ---------------------------------------------------------
+
+run spawn task --cwd "$T" --sh 'echo "a b" | tr a-z A-Z && echo "in-$((40 + 2))" && exit 3'
+eq "$RC" 0 "spawn --sh ($ERR)"
+K=${OUT#*	}
+wait_state task exited
+eq "$(field task exit_code)" 3 "shell task exit code"
+wait_output task "A B"
+wait_output task in-42
+run list task
+has "$OUT" "exit=3" "exit code in the table"
+run watch --once
+has "$OUT" "rex-tabs event=exited name=task block=$K exit=3" "watch shell task"
+run send task -- x
+eq "$RC" 3 "send to a finished shell task"
+run release task --close
+
+# A failure before the last part of a pipe or list is still seen through &&.
+run spawn task2 --sh 'false && echo not-reached'
+wait_state task2 exited
+eq "$(field task2 exit_code)" 1 "&& stops at a failure"
+run output task2
+case $OUT in *not-reached*) fail "ran past a failure" ;; *) ok ;; esac
+run release task2 --close
+
 # ---- a status that outlives its program ------------------------------------------------
 
 # A real shell: the "agent" runs in it, reports done, and quits back to it.

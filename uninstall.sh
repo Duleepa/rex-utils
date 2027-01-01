@@ -48,6 +48,18 @@ sha() {
   fi
 }
 
+# Put tab names back while we still can. tabs.json lists what was changed.
+root=$(cd "$(dirname "$0")" && pwd)
+marked=0
+if [ -f "$state/tabs.json" ]; then
+  if REX_TABS_STATE=$state /bin/bash "$root/bin/rex-tabs" marks clear; then
+    say "removed tab marks"
+  else
+    marked=1
+    warn "some tabs may still be marked; with Rex running: $root/bin/rex-tabs marks clear"
+  fi
+fi
+
 if [ -f "$manifest" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     hash=${line:0:64}
@@ -103,7 +115,10 @@ fi
 if [ "$purge" = 1 ]; then
   if [ -d "$state" ]; then
     # Delete only what rex-tabs creates, in case REX_TABS_STATE is shared.
-    rm -rf "$state/workers" "$state/names" "$state/seen" "$state/watch"
+    rm -rf "$state/workers" "$state/names" "$state/seen" "$state/watch" "$state/tabs.lock"
+    rm -f "$state/marks-off"
+    # The original tab names are still needed if some tabs are marked.
+    [ "$marked" = 1 ] || rm -f "$state/tabs.json"
     rmdir "$state" 2>/dev/null || warn "kept $state: it holds other files"
     say "purged state in $state"
   fi

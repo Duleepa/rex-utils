@@ -194,6 +194,26 @@ check "shared state: own data removed" missing "$REX_TABS_STATE/workers"
 check "shared state: other file kept" test -f "$REX_TABS_STATE/other"
 unset REX_TABS_STATE
 
+# Tab marks are removed before the command goes, with the repo's copy of it.
+new_home "marks"
+state="$HOME/.local/state/rex-tabs"
+printf '#!/bin/bash\necho "$REX_TABS_STATE $*" >>"%s"\n[ ! -e "%s" ]\n' "$tmp/marks.log" "$tmp/marks.fail" > "$src/bin/rex-tabs"
+mkdir -p "$state/workers"
+check "marks: install" status 0 install
+check "no mark state: uninstall" status 0 uninstall
+check "no mark state: nothing to clear" missing "$tmp/marks.log"
+echo '{}' > "$state/tabs.json"; : > "$state/marks-off"
+check "marks: reinstall" status 0 install
+check "marks: purge" status 0 uninstall --purge-state
+check "marks cleared first" test "$(cat "$tmp/marks.log")" = "$state marks clear"
+check "marks: state purged" missing "$state"
+mkdir -p "$state/workers"; echo '{}' > "$state/tabs.json"; : > "$tmp/marks.fail"
+check "marks: install again" status 0 install
+check "failed clear: uninstall still succeeds" status 0 uninstall --purge-state
+check "failed clear: warns" has "$tmp/out" "marks clear"
+check "failed clear: original names kept" test -f "$state/tabs.json"
+check "failed clear: records purged" missing "$state/workers"
+
 check "rex was never called" missing "$tmp/rex.log"
 
 if [ "$fails" != 0 ]; then

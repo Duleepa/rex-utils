@@ -17,6 +17,7 @@ Do not blanket-allow any of these in agent permission settings:
 - `rex send*` (this pattern also covers `rex send-key`)
 - `rex api call`
 - `rex-tabs send`
+- `rex-tabs spawn` (it runs any command)
 
 Any of them can type into another tab without you seeing it first. Broader patterns such as `rex *` or `rex-tabs *` include them. Command pattern rules are also easy to sidestep, for example with a full path or a wrapper script, so treat them as a guard against accidents. [Using it with Claude Code](claude-code.md) has example settings.
 
@@ -34,7 +35,17 @@ It cannot protect against:
 - `--force`, which skips the "no status" and stale status checks (never the `blocked` check).
 - `rex send`, `rex send-key` and `rex api call`, which check nothing.
 
-Use `--expect-status` when spawning agents.
+Use `--expect-status` when spawning agents. `spawn --agent` does.
+
+## Agents and permission prompts
+
+`send` protects a permission prompt only if the agent reports `blocked` for it. **This was not observed live for any agent.** Codex, OpenCode and Antigravity do so according to their own code; for Claude Code only the folder trust prompt was seen. An agent that does not report it, a new version that stops doing so, or a program not in [the list](cli.md#agents) leaves the prompt unprotected: `send` then presses Enter on it, which can approve it. Read the worker's `output` before sending, and do not send if it is asking something.
+
+Reporting can be turned off or be unavailable (Antigravity has `AGY_CLI_OSC7501=off`). A worker started with `--agent` then reports nothing and `send` refuses it. Codex reports nothing on its sign-in screen, and is refused for the same reason.
+
+## Shell tasks
+
+`spawn --sh` hands its argument to `/bin/sh`. Anything in that string runs with your permissions. Never build it from untrusted text, such as another worker's output, a status message, a file or a web page. This is also a reason not to blanket-allow `rex-tabs spawn` in agent permission settings.
 
 ## Untrusted worker output
 

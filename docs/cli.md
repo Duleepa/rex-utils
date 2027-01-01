@@ -4,6 +4,8 @@
 
 ```
 rex-tabs spawn NAME [--cwd DIR] [--expect-status] [--focus] [--json] -- CMD [ARG...]
+rex-tabs spawn NAME --agent AGENT [--model MODEL] [...] [-- PROMPT]
+rex-tabs spawn NAME --sh 'COMMAND LINE' [...]
 rex-tabs adopt BLOCK --name NAME [--json]
 rex-tabs release TARGET [--close]
 rex-tabs takeover OLD_CONTROLLER [--force]
@@ -55,14 +57,69 @@ Errors go to stderr as `rex-tabs: <message>`. If Rex cannot be reached, workers 
 
 ### spawn
 
-Starts `CMD` in a new tab in the controller's session and records it as a worker. Prints `NAME<TAB>BLOCK`.
+Starts a program in a new tab in the controller's session and records it as a worker. Prints `NAME<TAB>BLOCK`. Say what to start in one of three ways:
+
+| Form | Starts |
+|---|---|
+| `-- CMD [ARG...]` | `CMD`, passed unchanged |
+| `--agent AGENT [--model MODEL] [-- PROMPT]` | a coding agent, see [Agents](#agents) |
+| `--sh 'COMMAND LINE'` | `/bin/sh -c 'COMMAND LINE'`, a one-off shell task |
+
+Common options:
 
 - `--cwd DIR`: working directory (default: the current one).
-- `--expect-status`: the program should report a status. Use it for agents.
+- `--expect-status`: the program should report a status. `--agent` sets it; add it for an agent you start with `--`.
 - `--focus`: switch to the new tab. By default focus stays where it is.
 - `--json`: JSON output.
 
-`CMD` is passed unchanged. The tab stays open after the program exits, so its exit code and output remain readable.
+The tab stays open after the program exits, so its exit code and output remain readable.
+
+```sh
+rex-tabs spawn api --agent codex -- "Fix the failing API tests"
+rex-tabs spawn tests --sh 'make test 2>&1 | tail -n 40'
+rex-tabs spawn server -- python3 -m http.server
+```
+
+#### Shell tasks
+
+`--sh` takes one command line, so pipes, `&&`, redirections and variables work. When it ends, `list` and `watch` show `exited` with the exit code. The exit code is the shell's: for a pipeline it is the last command's, so `make test | tail` reports success even if the tests fail. Use `make test >log 2>&1; rc=$?; tail log; exit $rc` when the code matters.
+
+**The line is run by a shell.** Never build it from untrusted text, such as another worker's output, a file or a web page.
+
+#### Agents
+
+`AGENT` is `claude`, `codex`, `opencode` or `agy` (`antigravity` is the same). `PROMPT` is one argument; it may start with `-` and hold quotes and newlines. Without `-- PROMPT` the agent starts at its input box. A program that is not installed gives exit 7.
+
+No flag that skips or approves permissions is ever added: the agent runs in the mode you configured. To pass other flags, or to start an agent that is not listed, use `-- CMD` with `--expect-status`.
+
+| Agent | Command that is run |
+|---|---|
+| `claude` | `claude [--model=MODEL] -- PROMPT` |
+| `codex` | `codex [--model=MODEL] -- PROMPT` |
+| `opencode` | `opencode --prompt=PROMPT` |
+| `agy` | `agy [--model=MODEL] --prompt-interactive=PROMPT` |
+
+- OpenCode's interactive screen has no model option, so `--model` is refused. Choose the model in the tab with `/models`.
+- A Claude Code prompt that is a single word gets a trailing space, because `claude` would otherwise run a subcommand of that name.
+- Model names are passed as given and checked by the agent, not by `rex-tabs`.
+
+What was verified, on macOS with Rex 1.0.1. **Seen** means observed live; **code** means read from the program or its source, and not observed. None needed a Rex integration or hook.
+
+| | Claude Code | Codex | OpenCode | Antigravity |
+|---|---|---|---|---|
+| Version | 2.1.358 | 0.180.0 | 2.5.1 | 1.6.7 |
+| Starts with a prompt | seen | code (`--help`) | seen | code (`--help`) |
+| `--model` | seen | code (`--help`) | none | code (`--help`) |
+| `idle` | seen | code | seen | seen, only after quitting |
+| `working` | seen | code | seen | code |
+| `done` | seen | code | never reported: a finished turn is `idle` | code |
+| `blocked`, folder trust | seen | code | no such screen seen | unknown |
+| `blocked`, sign-in | not tried | seen: reports **nothing** | not tried | seen |
+| `blocked`, permission or question | **not checked** | code | code | code |
+| `send`: one message, also multi-line | seen | not tested | seen | not tested |
+| After it quits to a shell | status removed (seen) | removed (code) | removed (seen) | `idle` stays; `send` refuses it (seen) |
+
+Codex and Antigravity were not signed in on the machine used, so nothing beyond their sign-in screens was run.
 
 ### adopt
 
@@ -92,7 +149,7 @@ The plain form is a header and the columns `NAME STATE KIND PROCESS BLOCK MESSAG
   "process":"claude","title":"api tests","exit_code":null,"updated_at":"2027-01-01T10:02:00Z"}]}
 ```
 
-Unavailable values are `null`. With `--all`, the top-level `controller` is `null`. `origin` is `spawn` or `adopt`.
+Unavailable values are `null`. In the plain table an exited worker's `MESSAGE` is `exit=N`. With `--all`, the top-level `controller` is `null`. `origin` is `spawn` or `adopt`.
 
 ### controllers
 
@@ -224,4 +281,4 @@ The first match wins:
 
 ## State files
 
-Records live under `$REX_TABS_STATE`, one JSON file per worker. `tabs.json` holds the tab names to put back, and `marks-off` exists while marking is off. A spawned worker's record includes its command line and working directory, so do not put secrets in `CMD`.
+Records live under `$REX_TABS_STATE`, one JSON file per worker. `tabs.json` holds the tab names to put back, and `marks-off` exists while marking is off. A spawned worker's record includes its command line and working directory, so do not put secrets in `CMD`, a prompt or an `--sh` line.

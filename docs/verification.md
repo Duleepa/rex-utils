@@ -12,6 +12,9 @@ result was observed in that run, not read from documentation.
 | Bash | 3.2.57 (`/bin/bash`) |
 | jq | 1.7.1 |
 | Claude Code | 2.1.358, model `claude-haiku-5-5` |
+| Codex CLI | 0.180.0 |
+| OpenCode | 2.5.1 |
+| Antigravity (`agy`) | 1.6.7 |
 
 Run on 2027-01-01.
 
@@ -19,8 +22,8 @@ Run on 2027-01-01.
 
 | Command | Result |
 |---|---|
-| `/bin/bash tests/run.sh` | all 7 test files passed (uses a fake rex) |
-| `/bin/bash tests/smoke.sh` | 108 passed, 0 failed, against the live server |
+| `/bin/bash tests/run.sh` | all 8 test files passed (uses a fake rex) |
+| `/bin/bash tests/smoke.sh` | 119 passed, 0 failed, against the live server |
 | `rex config check rex/rex_tabs.lua` | 4 actions, no errors |
 
 ## Seen on the live server
@@ -95,6 +98,45 @@ folder trust prompt, and `program_status` reported `state=blocked`,
 `kind=permission`, `msg="trust this folder"`. This was read with `rex block call`,
 not with `rex-tabs`.
 
+## Agents and shell tasks
+
+Seen in a throwaway session with a temporary state directory, ended afterwards.
+No setting or sign-in was changed, no integration installed and no prompt on
+screen answered. `rex skill status` showed no Codex hook and no hook support for
+OpenCode, so the statuses below come from the agents themselves.
+
+- A spawned tab got the login shell's `PATH`, so agents are found by name.
+- **OpenCode.** With a prompt: `working`, then `idle`; never `done`. Without one:
+  `idle`. The status `owner.pid` equalled the foreground pid, although a
+  background service did the work. `send` of one line and of two lines each gave
+  one message. Quitting with `/exit`, in a tab of its own and in a shell that
+  stays open, removed its status.
+- OpenCode's interactive command rejected `--model`, `-m` and `--prompt -x` with
+  its usage text and accepted `--prompt=-x`. A prompt starting with `-`, with
+  quotes, `$(...)` and a newline, arrived unchanged as one message.
+- **Antigravity.** Not signed in: it reported `blocked`, `kind=auth`,
+  `msg="Sign in required"` and `send` was refused. `owner.pid` equalled the
+  foreground pid. After Ctrl-C in a shell that stays open it left `idle` behind,
+  and `send` refused it as stale.
+- **Codex.** Not signed in: the sign-in screen reported nothing, and `send` was
+  refused for a worker that expects status.
+- **`--agent`.** All four started. Codex and Antigravity stopped at sign-in with
+  a model and a multi-line prompt on the command line. Claude Code took `- Reply
+  with the word ok` and `mcp ` as prompts and reported `done`. `claude -- mcp`,
+  run directly, started the `mcp` subcommand instead.
+- **`--sh`.** Pipes and `&&` ran; `list` showed `exited` and `exit=3`.
+
+Read, not observed:
+
+- Codex source at tag `rust-v0.180.0`: it reports `idle`, `working`, `done`,
+  `error`, and `blocked` for approvals (`permission`), questions and the folder
+  trust and hooks screens, without asking the terminal first.
+- The OpenCode 2.5.1 program: it reports only `blocked` (permission or
+  question), `working` and `idle`, for the sessions open in it.
+- The change notes inside the Antigravity 1.6.7 program: it reports `working`,
+  `blocked`, `done`, `error` and `idle` after checking that the terminal
+  supports it.
+
 ## Seen about Rex
 
 - A per-block CLI call without `-s` does not find a block in another session
@@ -116,11 +158,12 @@ not with `rex-tabs`.
 - The four palette actions themselves: their prompts, pickers, error display,
   and `session.select` switching the app to another session.
 - `rex config reload`, and loading the module into the running server.
-- A real Claude Code tool permission prompt or question. That these report
-  `blocked` was not checked here.
+- A tool permission prompt or question from any agent. That these report
+  `blocked` was not seen.
+- Codex and Antigravity signed in: their `working`, `done` and permission states,
+  `send` to them, and that their prompt is submitted.
 - The skill driving a controller agent (README quickstart step 6).
-- Claude Code started with a prompt on its command line, or quitting any way
-  other than `/exit`.
+- Claude Code quitting any way other than `/exit`.
 - A prompt appearing between paste and Enter on a live agent (fake rex only).
 - `takeover --force`, `spawn --focus` and the `--json` forms of `spawn` and
   `adopt` on the live server (fake rex only).

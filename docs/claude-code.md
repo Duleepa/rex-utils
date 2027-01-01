@@ -9,6 +9,8 @@ Run Claude Code in one Rex tab and make it the controller. It starts or adopts w
 ## What to ask
 
 - "Spawn a worker called api to fix the failing API tests."
+- "Run the test suite in a tab and tell me the result." (a plain shell task)
+- "Start a Codex worker to review the changes."
 - "What are my tabs doing?"
 - "Watch the workers and tell me when one is blocked or done."
 - "What did the api worker change?"
@@ -51,5 +53,7 @@ You may want to let the controller read status without prompting. For example, i
 Do not allow the commands in the `ask` list, or broader patterns that cover them such as `Bash(rex:*)` or `Bash(rex-tabs:*)`. See [Security](security.md).
 
 ## Other agents
+
+Claude can start Codex, OpenCode or Antigravity workers with `rex-tabs spawn NAME --agent AGENT`; see [what was verified](cli.md#agents). If you name no agent, it uses Claude Code.
 
 Only the skill is specific to Claude Code. The [command line tool](cli.md) works with any program, and any agent that can run shell commands can act as a controller if you give it the same rules.

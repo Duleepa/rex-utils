@@ -6,7 +6,7 @@ Utilities for [Rex](https://www.superlogical.com/rex/docs), the terminal multipl
 
 `rex-tabs` lets one tab, the **controller**, own other tabs, the **workers**. The controller can start them, watch them, read their output, send them text, and say which one needs you.
 
-It is useful when you run several coding agents or long jobs side by side and want one place to ask "what is everyone doing?". It works with any program. A Claude Code skill is included.
+It is useful when you run several coding agents or long jobs side by side and want one place to ask "what is everyone doing?". It starts Claude Code, Codex, OpenCode and Antigravity workers and one-off shell tasks, and works with any other program. A Claude Code skill is included.
 
 The Rex tab list shows who is who. The controller's tab is marked `◆`, and its workers sit below it, marked `↳`:
 
@@ -32,6 +32,7 @@ Rex has **no documented sidebar or panel API**, so there is no sidebar. The UI i
 - `jq`
 - Bash 3.2 or later
 - Optional: Claude Code, for the skill
+- Optional: `codex`, `opencode` or `agy`, to start those workers
 
 It has been developed against Rex 1.0.1 on macOS. Rex on Linux has not been tried.
 
@@ -69,10 +70,10 @@ Make sure `~/.local/bin` is on your `PATH`.
 
 Run these in a Rex tab. That tab becomes the controller.
 
-1. Start a worker that finishes on its own:
+1. Start a shell task, a worker that finishes on its own:
 
    ```sh
-   rex-tabs spawn hello -- sh -c 'echo hello; sleep 20; exit 3'
+   rex-tabs spawn hello --sh 'echo hello && sleep 20 && exit 3'
    ```
 
 2. See it, then read its output:
@@ -94,14 +95,16 @@ Run these in a Rex tab. That tab becomes the controller.
    rex-tabs release hello --close
    ```
 
-5. Start an agent. `--expect-status` tells `rex-tabs` this program should report its state, so it will not type into the tab while nothing is reported.
+5. Start an agent. `--agent` takes `claude`, `codex`, `opencode` or `agy`, and `rex-tabs` then will not type into the tab while nothing is reported.
 
    ```sh
-   rex-tabs spawn reader --expect-status -- claude "Summarize what the tests in this project cover"
+   rex-tabs spawn reader --agent claude -- "Summarize what the tests in this project cover"
    rex-tabs board
    ```
 
-   If the agent shows a permission or folder trust prompt, the board shows `blocked`. Answer it yourself in that tab; `rex-tabs send` refuses to.
+   [What was verified for each agent](docs/cli.md#agents) differs; read it before you rely on `send`.
+
+   If the agent shows a permission or folder trust prompt, answer it yourself in that tab. While the agent reports it, the board shows `blocked` and `rex-tabs send` refuses.
 
 6. Or let an agent be the controller: start `claude` in a Rex tab and ask "spawn a worker to run the tests and tell me when it finishes".
 

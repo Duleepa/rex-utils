@@ -24,7 +24,7 @@ The skill has Claude run `rex-tabs watch` with the Monitor tool, with a 30 minut
 
 Claude will not answer a worker's permission prompt or question. It tells you which tab and what is asked, and you answer there. `rex-tabs send` also refuses while a worker is `blocked`.
 
-Claude Code's folder trust prompt, shown the first time it runs in a directory, has been observed reporting `state=blocked` with `kind=permission`. We have not checked that every Claude Code dialog reports a status. For that reason, spawn agents with `--expect-status`: `send` then also refuses while the worker reports nothing.
+Claude Code's folder trust prompt, shown the first time it runs in a directory, has been observed reporting `state=blocked` with `kind=permission`. So have a Bash permission prompt (`permission`) and a question to the user (`question`); `send` refused both, also with `--force`. Other Claude Code dialogs were not checked. For that reason, spawn agents with `--expect-status`: `send` then also refuses while the worker reports nothing.
 
 Workers run with whatever permission mode your Claude Code settings give them. `rex-tabs` adds no flags, and the skill tells Claude not to loosen permissions unless you ask for it by name.
 

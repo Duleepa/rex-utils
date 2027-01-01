@@ -262,7 +262,7 @@ Nobody commits or edits another part's files. `LICENSE` and this plan belong to 
 
 **Assumed, from docs or the brief; not tested:**
 
-- Claude Code reports `blocked` for every permission prompt and question. The folder trust prompt has been seen reporting `blocked`. If another dialog is not reported, `send` can only guard it through `expect_status`.
+- Claude Code reports `blocked` for every permission prompt and question. The folder trust prompt, a Bash permission prompt and a question have been seen reporting `blocked`. If another dialog is not reported, `send` can only guard it through `expect_status`.
 - Paste plus Enter submits correctly in Claude Code's input box, including multi-line text.
 - `rex.ui.pick`, `focus_block` from an action, and `session.select` across sessions behave as documented in the app.
 - Status records are removed when an agent quits inside a shell that stays open.
@@ -271,7 +271,7 @@ Nobody commits or edits another part's files. `LICENSE` and this plan belong to 
 
 **Risks that remain:**
 
-- `blocked` for a permission prompt or question was not seen live for any agent; see [the table](cli.md#agents). Codex, OpenCode and Antigravity report it according to their own code.
+- `blocked` for a permission prompt or question was seen live only for Claude Code; see [the table](cli.md#agents). Codex, OpenCode and Antigravity report it according to their own code.
 - OpenCode reports no `done`. A turn that starts and ends between two watch passes by a new watcher is not announced.
 
 - A prompt can appear between the last state check and Enter. The window is small, not zero.

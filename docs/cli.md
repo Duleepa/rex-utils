@@ -65,6 +65,8 @@ Starts a program in a new tab in the controller's session and records it as a wo
 | `--agent AGENT [--model MODEL] [-- PROMPT]` | a coding agent, see [Agents](#agents) |
 | `--sh 'COMMAND LINE'` | `/bin/sh -c 'COMMAND LINE'`, a one-off shell task |
 
+Rex starts commands with your login shell's environment and does not read files such as `~/.zshrc`. If a program is only set up there and is not found, give its full path.
+
 Common options:
 
 - `--cwd DIR`: working directory (default: the current one).
@@ -115,7 +117,7 @@ What was verified, on macOS with Rex 1.0.1. **Seen** means observed live; **code
 | `done` | seen | code | never reported: a finished turn is `idle` | code |
 | `blocked`, folder trust | seen | code | no such screen seen | unknown |
 | `blocked`, sign-in | not tried | seen: reports **nothing** | not tried | seen |
-| `blocked`, permission or question | **not checked** | code | code | code |
+| `blocked`, permission or question | seen | code | code | code |
 | `send`: one message, also multi-line | seen | not tested | seen | not tested |
 | After it quits to a shell | status removed (seen) | removed (code) | removed (seen) | `idle` stays; `send` refuses it (seen) |
 

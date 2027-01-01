@@ -39,7 +39,7 @@ Use `--expect-status` when spawning agents. `spawn --agent` does.
 
 ## Agents and permission prompts
 
-`send` protects a permission prompt only if the agent reports `blocked` for it. **This was not observed live for any agent.** Codex, OpenCode and Antigravity do so according to their own code; for Claude Code only the folder trust prompt was seen. An agent that does not report it, a new version that stops doing so, or a program not in [the list](cli.md#agents) leaves the prompt unprotected: `send` then presses Enter on it, which can approve it. Read the worker's `output` before sending, and do not send if it is asking something.
+`send` protects a permission prompt only if the agent reports `blocked` for it. For Claude Code this was seen live for a Bash permission prompt, a question and the folder trust prompt. **It was not observed for Codex, OpenCode or Antigravity**, which do so according to their own code or change notes. An agent that does not report it, a new version that stops doing so, or a program not in [the list](cli.md#agents) leaves the prompt unprotected: `send` then presses Enter on it, which can approve it. Read the worker's `output` before sending, and do not send if it is asking something.
 
 Reporting can be turned off or be unavailable (Antigravity has `AGY_CLI_OSC7501=off`). A worker started with `--agent` then reports nothing and `send` refuses it. Codex reports nothing on its sign-in screen, and is refused for the same reason.
 

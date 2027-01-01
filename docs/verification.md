@@ -137,6 +137,13 @@ Read, not observed:
   `blocked`, `done`, `error` and `idle` after checking that the terminal
   supports it.
 
+In a throwaway session, with `--permission-mode default`, two more workers:
+
+- One asked to run a Bash command that needed approval: `list` showed `blocked`,
+  kind `permission`. One that asked the user a question: `blocked`, kind
+  `question`. `send` refused both (exit 5), also with `--force`, and the command
+  waiting for approval did not run. Neither prompt was answered.
+
 ## Seen about Rex
 
 - A per-block CLI call without `-s` does not find a block in another session
@@ -158,8 +165,8 @@ Read, not observed:
 - The four palette actions themselves: their prompts, pickers, error display,
   and `session.select` switching the app to another session.
 - `rex config reload`, and loading the module into the running server.
-- A tool permission prompt or question from any agent. That these report
-  `blocked` was not seen.
+- A tool permission prompt or question from Codex, OpenCode or Antigravity.
+  That these report `blocked` was not seen.
 - Codex and Antigravity signed in: their `working`, `done` and permission states,
   `send` to them, and that their prompt is submitted.
 - The skill driving a controller agent (README quickstart step 6).

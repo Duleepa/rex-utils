@@ -38,7 +38,7 @@ Every command also accepts `--controller BLOCK`.
 
 **Reporting a finished task:** get `exit_code` from `rex-tabs list TARGET --json` and the output from `rex-tabs output TARGET`. Say the exit code (0 is success, -1 a signal) and quote the lines that show the result. The tab stays open until the user agrees to `release --close`.
 
-**Agent differences:** OpenCode never reports `done`; `idle` after `working` means its turn finished, and `list` shows it if the watch missed the change. Codex reports nothing on its sign-in screen, and Antigravity shows `blocked` with kind `auth`: tell the user to sign in there. Whether permission prompts show as `blocked` has not been seen live for any agent, so read `output` before every `send`, and do not send if the worker is asking something.
+**Agent differences:** OpenCode never reports `done`; `idle` after `working` means its turn finished, and `list` shows it if the watch missed the change. Codex reports nothing on its sign-in screen, and Antigravity shows `blocked` with kind `auth`: tell the user to sign in there. Only Claude Code has been seen live to show permission prompts as `blocked`, so for any worker read `output` before every `send`, and do not send if the worker is asking something.
 
 ## Rules
 

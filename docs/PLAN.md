@@ -48,6 +48,8 @@ Errors go to stderr as `rex-tabs: <message>`.
 
 ```
 rex-tabs spawn NAME [--cwd DIR] [--expect-status] [--focus] [--json] -- CMD [ARG...]
+rex-tabs spawn NAME --agent AGENT [--model MODEL] [...] [-- PROMPT]
+rex-tabs spawn NAME --sh 'COMMAND LINE' [...]
 rex-tabs adopt BLOCK --name NAME [--json]
 rex-tabs release TARGET [--close]
 rex-tabs takeover OLD_CONTROLLER [--force]
@@ -61,6 +63,7 @@ rex-tabs marks on|off|clear                 # tab marks, see 2.10
 rex-tabs help | version
 ```
 
+- **spawn forms**: exactly one of `-- CMD...`, `--agent A [--model M] [-- PROMPT]`, `--sh LINE`. `--agent` and `--sh` only build `CMD`; everything below applies to it. See 2.11.
 - **spawn**: claim the name; `rex window new NAME -s <controller> -c DIR --keep-open --focus=false --json -- CMD...` (`DIR` defaults to `$PWD`); read `.block_ids[0]` and `.window_id`; write the record. Undo the claim on failure. `CMD` is passed unchanged: never add flags, never change permission modes. Prints `NAME<TAB>BLOCK`.
 - **adopt**: block must exist (3), not be the controller itself and not be owned by anyone (4). `expect_status` is true if the block has a status record now. Prints `NAME<TAB>BLOCK`.
 - **release**: removes the record and name. Leaves the tab open unless `--close` (`rex block close`). An already closed block releases cleanly.
@@ -195,6 +198,18 @@ User-visible behaviour: [Command reference](cli.md#tab-marks). Contract:
 - **No entry, marked label** (lost `tabs.json`, new window IDs): an entry is rebuilt when the tab's records, including ones the command has just removed or moved, account for the label: `◆ Controller[ · SHORT]` on a controller tab (`original` = `SHORT` or `null`), or a `↳` list of worker names including one of the tab's (`original` = its name if spawned, else `null`). It then follows the rules above. An unreadable `tabs.json` stops all renaming.
 - Worker records are unchanged (schema 1). Labels read from Rex are untrusted: control characters are stripped before they are stored.
 
+### 2.11 Agents and shell tasks
+
+User-visible behaviour and what was verified: [Command reference](cli.md#agents). Contract:
+
+- `--sh LINE` runs `/bin/sh -c LINE`. `expect_status` only if asked. `--sh` excludes `--agent` and `--`.
+- `--agent` accepts `claude`, `codex`, `opencode`, `agy` and `antigravity` (= `agy`), builds the argv in the [table](cli.md#agents) and sets `expect_status`. Unknown agent, two prompt arguments, an empty prompt, `--model` without `--agent` or for `opencode`: exit 2. Not installed: exit 7. A refusal creates no tab and no name.
+- Values are joined to their flag (`--model=M`, `--prompt=P`), so a value that starts with `-` cannot become another flag.
+- Never add a permission-skipping or auto-approving flag.
+- No config file: other agents use the raw form.
+- No change to the staleness check. A status is written to the terminal by the program in it, also when a shared background server does the work, so `owner.pid` is the foreground process (seen with OpenCode and Antigravity).
+- The plain `list` shows `exit=N` as the message of an exited worker.
+
 ## 3. Work parts
 
 Wave 1 (parallel): P1, P2, P3, P4. Wave 2 (after all of wave 1): P5.
@@ -247,7 +262,7 @@ Nobody commits or edits another part's files. `LICENSE` and this plan belong to 
 
 **Assumed, from docs or the brief; not tested:**
 
-- Claude Code reports `blocked` for every permission prompt and question. The folder trust prompt has been seen reporting `blocked`. If another dialog is not reported, `send` can only guard it through `expect_status`.
+- Claude Code reports `blocked` for every permission prompt and question. The folder trust prompt, a Bash permission prompt and a question have been seen reporting `blocked`. If another dialog is not reported, `send` can only guard it through `expect_status`.
 - Paste plus Enter submits correctly in Claude Code's input box, including multi-line text.
 - `rex.ui.pick`, `focus_block` from an action, and `session.select` across sessions behave as documented in the app.
 - Status records are removed when an agent quits inside a shell that stays open.
@@ -255,6 +270,9 @@ Nobody commits or edits another part's files. `LICENSE` and this plan belong to 
 - Rex on Linux behaves the same; only macOS was tried.
 
 **Risks that remain:**
+
+- `blocked` for a permission prompt or question was seen live only for Claude Code; see [the table](cli.md#agents). Codex, OpenCode and Antigravity report it according to their own code.
+- OpenCode reports no `done`. A turn that starts and ends between two watch passes by a new watcher is not announced.
 
 - A prompt can appear between the last state check and Enter. The window is small, not zero.
 - A killed watcher may have advanced the cursor for a line nobody read; the skill re-runs `list` after re-arming.

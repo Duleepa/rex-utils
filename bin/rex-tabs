@@ -17,6 +17,8 @@ usage() {
 usage: rex-tabs COMMAND [--controller BLOCK]
 
   spawn NAME [--cwd DIR] [--expect-status] [--focus] [--json] -- CMD [ARG...]
+  spawn NAME --agent AGENT [--model MODEL] [...] [-- PROMPT]
+  spawn NAME --sh 'COMMAND LINE' [...]
   adopt BLOCK --name NAME [--json]
   release TARGET [--close]
   takeover OLD_CONTROLLER [--force]
@@ -29,6 +31,7 @@ usage: rex-tabs COMMAND [--controller BLOCK]
   marks on|off|clear
   help | version
 
+AGENT is claude, codex, opencode or agy (antigravity).
 TARGET is a worker name or an owned block ID. The controller defaults to $REX_BLOCK.
 USAGE
 }
@@ -504,14 +507,47 @@ cmd_marks() {
 
 # ---- commands --------------------------------------------------------------
 
+# Sets ARGV to the command that starts AGENT interactively. Never add a flag
+# that skips or approves permissions: the agent runs as the user configured it.
+# Every agent here reports its status to Rex, so the caller expects one.
+# MODEL and PROMPT are empty when not given.
+agent_argv() { # AGENT MODEL PROMPT
+  local prog=$1 model=$2 prompt=$3
+  case $prog in
+    antigravity) prog=agy ;;
+    claude|codex|opencode|agy) ;;
+    *) die 2 "unknown agent: $prog (claude, codex, opencode, agy); start any other program with -- CMD" ;;
+  esac
+  [ "$prog" != opencode ] || [ -z "$model" ] \
+    || die 2 "opencode has no option to choose a model; pick it in the tab with /models"
+  command -v "$prog" >/dev/null 2>&1 || die 7 "$prog is not installed"
+  ARGV=("$prog")
+  [ -z "$model" ] || ARGV+=("--model=$model")
+  [ -n "$prompt" ] || return 0
+  case $prog in
+    claude)
+      # Claude Code runs a subcommand named like the prompt, even after "--".
+      [[ "$prompt" =~ ^[a-z][a-z-]*$ ]] && prompt="$prompt "
+      ARGV+=(-- "$prompt") ;;
+    codex) ARGV+=(-- "$prompt") ;;
+    # With "=", a prompt that starts with "-" is still the prompt.
+    opencode) ARGV+=("--prompt=$prompt") ;;
+    agy) ARGV+=("--prompt-interactive=$prompt") ;;
+  esac
+}
+
 cmd_spawn() {
   local name="" cwd=$PWD expect=false focus=false json=false sep=false out err rc block window cmd record arg
+  local agent="" model="" line="" has_agent=false has_model=false has_sh=false
   while [ $# -gt 0 ]; do
     case $1 in
       --cwd) [ $# -ge 2 ] || die 2 "--cwd needs a directory"; cwd=$2; shift ;;
       --expect-status) expect=true ;;
       --focus) focus=true ;;
       --json) json=true ;;
+      --agent) [ $# -ge 2 ] || die 2 "--agent needs a name"; agent=$2; has_agent=true; shift ;;
+      --model) [ $# -ge 2 ] || die 2 "--model needs a value"; model=$2; has_model=true; shift ;;
+      --sh) [ $# -ge 2 ] || die 2 "--sh needs a command line"; line=$2; has_sh=true; shift ;;
       --) sep=true; shift; break ;;
       -*) die 2 "unknown option: $1" ;;
       *) [ -z "$name" ] || die 2 "put the command after --"; name=$1 ;;
@@ -520,7 +556,21 @@ cmd_spawn() {
   done
   need_controller
   is_name "$name" || die 2 "NAME must be 1-32 of A-Z a-z 0-9 . _ - and not start with . or -"
-  [ "$sep" = true ] && [ $# -gt 0 ] || die 2 "usage: spawn NAME [options] -- CMD [ARG...]"
+  [ "$has_model" = false ] || [ "$has_agent" = true ] || die 2 "--model needs --agent"
+  [ "$has_model" = false ] || [ -n "$model" ] || die 2 "--model needs a value"
+  if [ "$has_sh" = true ]; then
+    [ "$has_agent" = false ] && [ "$sep" = false ] || die 2 "--sh takes neither --agent nor -- CMD"
+    [ -n "$line" ] || die 2 "--sh needs a command line"
+    set -- /bin/sh -c "$line"
+  elif [ "$has_agent" = true ]; then
+    [ $# -le 1 ] || die 2 "the prompt must be one argument; quote it"
+    [ "$sep" = false ] || [ -n "${1:-}" ] || die 2 "empty prompt; leave out -- to start without one"
+    agent_argv "$agent" "$model" "${1:-}"
+    set -- "${ARGV[@]}"
+    expect=true
+  else
+    [ "$sep" = true ] && [ $# -gt 0 ] || die 2 "usage: spawn NAME [options] -- CMD [ARG...]"
+  fi
   cwd=$(cd -- "$cwd" 2>/dev/null && pwd) || die 2 "no such directory"
   cmd=$(for arg in "$@"; do jq -n --arg a "$arg" '$a'; done | jq -cs .) || die 1 "cannot encode command"
 
@@ -699,7 +749,8 @@ def cell: (. // "" | tostring | flat) | if . == "" then "-" else . end;'
 list_table() {
   jq -r "$JQ_TABLE"'
     [["NAME","STATE","KIND","PROCESS","BLOCK","MESSAGE"]]
-    + [.workers[] | [.name, .state, (.kind|cell), (.process|cell), .block_id, (.msg|cell|.[0:60])]]
+    + [.workers[] | [.name, .state, (.kind|cell), (.process|cell), .block_id,
+        (if .state == "exited" then "exit=\(.exit_code)" else .msg|cell|.[0:60] end)]]
     | table'
 }
 

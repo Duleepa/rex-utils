@@ -1,0 +1,98 @@
+#!/bin/bash
+# A stand-in for rex. Blocks are directories under $FAKE_REX_DIR/blocks/<uuid>.
+#   $FAKE_REX_DIR/log      one line per call
+#   $FAKE_REX_DIR/down     present: the server is unreachable (exit 4)
+#   $FAKE_REX_DIR/on_paste sourced after a paste, with $B set to the block directory
+# Like rex, a block is only found when -s names it or its session.
+set -u
+D=${FAKE_REX_DIR:?}
+{ printf '%q ' "$@"; echo; } >>"$D/log"
+
+[ "${1:-}" = --autostart=false ] || { echo "fake rex: missing --autostart=false" >&2; exit 99; }
+shift
+[ ! -e "$D/down" ] || { echo "Error: no Rex server is running" >&2; exit 4; }
+
+notfound() { echo "Error: block target not found" >&2; exit 3; }
+
+session="" block="" args=()
+parse() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -s) session=$2; shift ;;
+      -b) block=$2; shift ;;
+      -c) cwd=$2; shift ;;
+      --json|--trim|--keep-open) ;;
+      --focus=*) focus=${1#*=} ;;
+      --) shift; rest=("$@"); return ;;
+      *) args[${#args[@]}]=$1 ;;
+    esac
+    shift
+  done
+}
+
+# Sets B to the directory of block $1, looked up through session $session.
+find_block() {
+  B="$D/blocks/${1#block:}"
+  [ -d "$B" ] || notfound
+  [ "$session" = "$1" ] || [ "$session" = "$(cat "$B/session")" ] || notfound
+}
+
+case "$1 ${2:-}" in
+  "window new")
+    shift 2; cwd="" focus=true rest=()
+    parse "$@"
+    [ -d "$D/blocks/${session#block:}" ] || notfound
+    n=0
+    while :; do
+      n=$((n + 1)); id="00000000-0000-0000-0001-$(printf '%012d' "$n")"
+      mkdir "$D/blocks/$id" 2>/dev/null && break
+    done
+    B="$D/blocks/$id"
+    echo "session:s1" >"$B/session"
+    echo "window:w-$n" >"$B/window"
+    echo '{"last_exit":null,"child":{"name":"fake","argv0":"fake"}}' >"$B/process.json"
+    echo '{"records":[]}' >"$B/status.json"
+    echo "${args[0]}" >"$B/title"
+    echo "$cwd" >"$B/cwd"
+    echo "$focus" >"$B/focus"
+    printf '%s\0' "${rest[@]}" >"$B/argv"
+    printf '{"block_ids":["block:%s"],"window_id":"window:w-%s"}\n' "$id" "$n" ;;
+  "block inspect")
+    shift 2; parse "$@"
+    find_block "${args[0]}"
+    printf '{"session_id":"%s","block":{"block_id":"%s","window_id":"%s"}}\n' \
+      "$(cat "$B/session")" "${args[0]}" "$(cat "$B/window")" ;;
+  "block call")
+    shift 2; parse "$@"
+    find_block "$block"
+    case ${args[0]} in
+      process) cat "$B/process.json" ;;
+      program_status) cat "$B/status.json" ;;
+      title) jq -n --arg t "$(cat "$B/title")" '{title:$t}' ;;
+      *) echo "Error: unknown method" >&2; exit 1 ;;
+    esac ;;
+  "block close")
+    shift 2; parse "$@"
+    find_block "${args[0]}"
+    rm -rf "$B" ;;
+  "capture "*)
+    shift; parse "$@"
+    find_block "$block"
+    cat "$B/capture" 2>/dev/null || true ;;
+  "api call")
+    shift 2; parse "$@"
+    [ "${args[0]}" = block.event ] || { echo "Error: unknown method" >&2; exit 1; }
+    json=$(cat)
+    b=$(printf '%s' "$json" | jq -r .block_id)
+    find_block "$b"
+    printf '%s' "$json" >"$B/event.json"
+    printf '%s' "$json" | jq -j .event.payload.text >>"$B/pasted"
+    echo paste >>"$B/input"
+    [ ! -f "$D/on_paste" ] || . "$D/on_paste"
+    echo '{}' ;;
+  "send-key "*)
+    shift; parse "$@"
+    find_block "$block"
+    echo "key ${args[0]}" >>"$B/input" ;;
+  *) echo "Error: unknown command: $*" >&2; exit 2 ;;
+esac

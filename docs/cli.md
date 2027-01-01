@@ -1,0 +1,187 @@
+# Command reference
+
+## Synopsis
+
+```
+rex-tabs spawn NAME [--cwd DIR] [--expect-status] [--focus] [--json] -- CMD [ARG...]
+rex-tabs adopt BLOCK --name NAME [--json]
+rex-tabs release TARGET [--close]
+rex-tabs takeover OLD_CONTROLLER [--force]
+rex-tabs list [TARGET] [--all] [--json]
+rex-tabs controllers [--json]
+rex-tabs output TARGET [--lines N]
+rex-tabs send TARGET [--no-enter] [--force] -- TEXT
+rex-tabs watch [--interval SECS] [--timeout SECS] [--once] [--replay]
+rex-tabs board [--interval SECS]
+rex-tabs help | version
+```
+
+| Term | Meaning |
+|---|---|
+| `BLOCK` | a full Rex block ID, `block:<uuid>` |
+| `NAME` | `[A-Za-z0-9._-]{1,32}`, not starting with `.` or `-`, unique per controller |
+| `TARGET` | a `NAME`, or the `BLOCK` of a worker you own |
+| controller | the block that owns workers |
+
+Every command accepts `--controller BLOCK`. The default is `$REX_BLOCK`, which Rex sets in each pane. If neither is set, a command that needs a controller exits 2; `list --all`, `controllers`, `help` and `version` do not need one.
+
+## Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REX_BLOCK` | set by Rex | default controller |
+| `REX_TABS_STATE` | `${XDG_STATE_HOME:-$HOME/.local/state}/rex-tabs` | state directory (mode 700) |
+| `REX_TABS_REX` | `rex` | rex binary |
+
+The script appends `/opt/homebrew/bin`, `/usr/local/bin` and `$HOME/.local/bin` to `PATH`. It never starts a Rex server (`--autostart=false`).
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | internal error |
+| 2 | usage |
+| 3 | unknown target, or the block is gone |
+| 4 | ownership or name conflict |
+| 5 | send refused |
+| 6 | rex unavailable |
+| 7 | missing dependency (`jq`, `rex`) |
+
+Errors go to stderr as `rex-tabs: <message>`. If Rex cannot be reached, workers are never reported as closed.
+
+## Commands
+
+### spawn
+
+Starts `CMD` in a new tab in the controller's session and records it as a worker. Prints `NAME<TAB>BLOCK`.
+
+- `--cwd DIR`: working directory (default: the current one).
+- `--expect-status`: the program should report a status. Use it for agents.
+- `--focus`: switch to the new tab. By default focus stays where it is.
+- `--json`: JSON output.
+
+`CMD` is passed unchanged. The tab stays open after the program exits, so its exit code and output remain readable.
+
+### adopt
+
+Records an existing block as a worker. Prints `NAME<TAB>BLOCK`. The block must exist (else 3), must not be the controller, and must not already be owned (else 4). The worker expects status only if the block reports one at the time of adoption.
+
+### release
+
+Removes the worker record and name. The tab stays open unless you pass `--close`. Releasing an already closed worker works.
+
+### takeover
+
+Moves all workers of `OLD_CONTROLLER` to the current controller. It refuses (4) while the old controller's block still exists, unless you pass `--force`. Workers whose names clash are skipped, listed on stderr, and the command exits 4.
+
+### list
+
+Shows your workers, sorted by name, or just `TARGET`. `--all` shows every controller's workers.
+
+The plain form is a header and the columns `NAME STATE KIND PROCESS BLOCK MESSAGE`. The message is cut to 60 characters and `-` marks an empty value.
+
+`--json`:
+
+```json
+{"controller":"block:01a1...","workers":[
+ {"name":"api","block_id":"block:01a2...","controller":"block:01a1...",
+  "session_id":"session:01a3...","window_id":"window:01a4...","origin":"spawn",
+  "state":"blocked","kind":"permission","msg":"Run npm install?","app":"claude-code",
+  "process":"claude","title":"api tests","exit_code":null,"updated_at":"2027-01-01T10:02:00Z"}]}
+```
+
+Unavailable values are `null`. With `--all`, the top-level `controller` is `null`. `origin` is `spawn` or `adopt`.
+
+### controllers
+
+Lists blocks that own workers. `--json`:
+
+```json
+[{"block_id":"block:01a1...","title":"planner","live":true,"workers":3}]
+```
+
+### output
+
+Prints the last `N` lines (default 60) of the worker's terminal. Control characters other than tab and newline are removed. The text is wrapped in:
+
+```
+--- begin untrusted output: NAME [1a2b3c4d] ---
+--- end untrusted output: NAME [1a2b3c4d] ---
+```
+
+The token in brackets is random and new on each call. Only the end marker with the same token as the begin marker ends the output; any other marker-like line is part of it. Everything between them is untrusted.
+
+### send
+
+Pastes `TEXT` into the worker, waits briefly, checks the state again, and presses Enter.
+
+- `TEXT` of `-` reads from stdin.
+- `--no-enter`: paste without pressing Enter.
+- Control characters other than newline and tab are removed.
+
+| Worker state | Result |
+|---|---|
+| `blocked` | refused (5). `--force` does not override this. |
+| `exited` or `closed` | refused (3) |
+| `none`, and the worker expects status | refused (5). `--force` overrides this. |
+| status is stale, and the worker expects status | refused (5). `--force` overrides this. |
+
+A status is stale when the process that reported it is no longer the one in the foreground, for example a `done` left behind by an agent that quit to a shell. The same checks run again before Enter. `list` and `watch` still show the reported state.
+
+The check needs Rex to know both process IDs. If the status record has no owner, or there is no foreground process to compare with, the status is accepted as it is. A program that reports and then hands the terminal to a child process (an editor, say) also looks stale until it is back in the foreground or reports again.
+
+If the worker becomes `blocked` between the paste and Enter, Enter is not pressed and the command exits 5. The pasted text may still be in the worker's input.
+
+### watch
+
+Prints one line per event that may need attention.
+
+- `--interval SECS`: time between polls (default 2).
+- `--timeout SECS`: stop after this long (default 1740, just under 30 minutes). `0` means no timeout.
+- `--once`: one pass, then exit with no `watch-ended` line.
+- `--replay`: ignore what was already reported, once, and report current states.
+
+Only one watcher per controller stays active: a newer one makes the older one exit quietly. A controller with no workers keeps watching and picks up new ones.
+
+```
+rex-tabs event=blocked name=api block=block:01a2... kind=permission msg="Run npm install?"
+rex-tabs event=exited name=tests block=block:01a5... exit=1
+rex-tabs event=watch-ended reason=timeout
+```
+
+Fields appear in the order `event`, `name`, `block`, `kind`, `exit`, `msg`; optional ones are left out. `msg` is last, is a JSON string of at most 200 characters, and is untrusted.
+
+| Event | When |
+|---|---|
+| `blocked`, `done`, `error` | the worker entered that state, or reported it again with a new timestamp |
+| `idle` | went from `working` or `blocked` to `idle` |
+| `exited` | the program ended (with `exit`) |
+| `closed` | the tab is gone; reported once; the record stays until `release` |
+| `ended` | had a status, now has none (the agent quit, the tab is still open) |
+| `silent` | expects status but has never had one, 60 s after it was created; reported once |
+| `unreachable` | three polls in a row failed (no `name` or `block`); once until Rex is back |
+| `watch-ended` | `--timeout` was reached; exit 0 |
+
+A worker not seen by any earlier watch reports `blocked`, `done`, `error`, `exited` and `closed` states. A state that still holds is never missed, including changes made while nothing was watching. A state that came and went in that time can be.
+
+### board
+
+Redraws the `list` view every `--interval SECS` until Ctrl-C.
+
+### help, version
+
+Print usage or the version.
+
+## States
+
+The first match wins:
+
+1. `closed`: the block no longer exists.
+2. `exited`: the program ended. `exit_code` is -1 if a signal ended it.
+3. The program's reported status. If it has several, the order is `blocked`, `error`, `working`, `done`, `idle`.
+4. `none`: nothing reported.
+
+## State files
+
+Records live under `$REX_TABS_STATE`, one JSON file per worker. A spawned worker's record includes its command line and working directory, so do not put secrets in `CMD`.

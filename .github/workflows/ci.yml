@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      # v6.0.3 or later: this repository uses SHA-256 object names.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Tests
+        run: /bin/bash tests/run.sh
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # v6.0.3 or later: this repository uses SHA-256 object names.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install luac and shellcheck
+        run: sudo apt-get update && sudo apt-get install -y lua5.1 shellcheck
+      - name: shellcheck
+        run: shellcheck -x --severity=warning bin/rex-tabs install.sh uninstall.sh
+      # Tests pass the status name "done" as an argument (SC1010), check $? after
+      # a condition (SC2319) and set variables in a sourced file (SC2034).
+      - name: shellcheck (tests)
+        run: shellcheck -x --severity=warning --exclude=SC1010,SC2034,SC2319 tests/*.sh tests/fake-rex/rex
+      - name: Lua syntax
+        run: luac5.1 -p rex/rex_tabs.lua

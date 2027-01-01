@@ -13,6 +13,7 @@ rex-tabs output TARGET [--lines N]
 rex-tabs send TARGET [--no-enter] [--force] -- TEXT
 rex-tabs watch [--interval SECS] [--timeout SECS] [--once] [--replay]
 rex-tabs board [--interval SECS]
+rex-tabs marks on|off|clear
 rex-tabs help | version
 ```
 
@@ -23,7 +24,7 @@ rex-tabs help | version
 | `TARGET` | a `NAME`, or the `BLOCK` of a worker you own |
 | controller | the block that owns workers |
 
-Every command accepts `--controller BLOCK`. The default is `$REX_BLOCK`, which Rex sets in each pane. If neither is set, a command that needs a controller exits 2; `list --all`, `controllers`, `help` and `version` do not need one.
+Every command accepts `--controller BLOCK`. The default is `$REX_BLOCK`, which Rex sets in each pane. If neither is set, a command that needs a controller exits 2; `list --all`, `controllers`, `marks`, `help` and `version` do not need one.
 
 ## Environment
 
@@ -169,9 +170,46 @@ A worker not seen by any earlier watch reports `blocked`, `done`, `error`, `exit
 
 Redraws the `list` view every `--interval SECS` until Ctrl-C.
 
+### marks
+
+Controls [tab marks](#tab-marks). It applies to all controllers that use the same state directory.
+
+- `marks off`: stop marking, and put tab names back. Nothing is renamed or moved until `marks on`.
+- `marks on`: mark and arrange the tabs of all current workers. Marking is on until you turn it off.
+- `marks clear`: put tab names back without changing the setting. The next `spawn`, `adopt`, `release` or `takeover` marks them again.
+
+It exits 6 if Rex cannot be reached and 1 if a tab could not be updated. Run it again then.
+
 ### help, version
 
 Print usage or the version.
+
+## Tab marks
+
+`spawn`, `adopt`, `release` and `takeover` label Rex tabs, so the tab list shows who owns what:
+
+```
+◆ Controller · photo site
+↳ dependencies
+↳ prior-art
+```
+
+| Tab holds | Label |
+|---|---|
+| a controller | `◆ Controller · SHORT`, or `◆ Controller` |
+| a worker | `↳ NAME` |
+| a worker that is also a controller | `↳ ◆ NAME` |
+| several workers | `↳ NAME, NAME`, in the order they were added |
+
+- `SHORT` is the tab's own name if you gave it one, otherwise the name of the directory the controller pane was in when first marked. It is left out for your home directory, `/`, and a tab named `Controller`.
+- Marks belong to tabs, and workers are panes. A worker pane in its controller's own tab adds no `↳`. A tab that holds workers of several controllers lists all their names. An adopted pane marks the whole tab, other panes included. Labels are cut to Rex's limit of 128 characters.
+- Each worker tab is moved directly below its controller's tab, in the order the workers were added, followed by its own workers. A tab shared by two controllers' workers follows the controller of the earliest one. A worker in another session is marked but not moved. Moving a tab does not change which tab is focused.
+- A released tab gets its old name back, or Rex's automatic name if it had none. It is not moved back. The controller's mark goes when its last worker is released. `takeover` moves marks and workers to the new controller.
+- **Your names win.** If you rename a marked tab, `rex-tabs` leaves your name alone, also on release. It still moves the tab. If you give it the exact mark again, it counts as the mark.
+- Marks are updated only by those four commands and `marks on`. A tab you close or drag elsewhere is not noticed until the next one.
+- Marks are cosmetic. A failure to rename or move never changes a command's output or exit code. Each rename or move has a time limit; a slow server can delay a command by about ten seconds at most, and the next command tries again.
+
+Rex names a tab nobody named `Window` followed by the end of its ID, and shows an automatic title for it. A tab you named exactly that cannot be told apart, and is treated as unnamed.
 
 ## States
 
@@ -184,4 +222,4 @@ The first match wins:
 
 ## State files
 
-Records live under `$REX_TABS_STATE`, one JSON file per worker. A spawned worker's record includes its command line and working directory, so do not put secrets in `CMD`.
+Records live under `$REX_TABS_STATE`, one JSON file per worker. `tabs.json` holds the tab names to put back, and `marks-off` exists while marking is off. A spawned worker's record includes its command line and working directory, so do not put secrets in `CMD`.

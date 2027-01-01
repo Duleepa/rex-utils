@@ -19,14 +19,15 @@ Run on 2027-01-01.
 
 | Command | Result |
 |---|---|
-| `/bin/bash tests/run.sh` | all 5 test files passed (uses a fake rex) |
-| `/bin/bash tests/smoke.sh` | 76 passed, 0 failed, against the live server |
+| `/bin/bash tests/run.sh` | all 6 test files passed (uses a fake rex) |
+| `/bin/bash tests/smoke.sh` | 104 passed, 0 failed, against the live server |
 | `rex config check rex/rex_tabs.lua` | 4 actions, no errors |
 
 ## Seen on the live server
 
-`tests/smoke.sh` puts everything in one extra session, with a temporary state
-directory, so each per-block call crosses sessions.
+`tests/smoke.sh` puts everything in extra sessions of its own (one, plus a
+second for the cross-session mark check), with a temporary state directory, so
+each per-block call crosses sessions.
 
 - `spawn`, `adopt`, `list`, `output`, `send` (argument, multi-line, stdin),
   `release` with and without `--close`, `takeover` of a gone controller,
@@ -38,7 +39,7 @@ directory, so each per-block call crosses sessions.
   exited one (3); to one that expects status and reports none (5).
 - A server that cannot be reached gives exit 6, not closed workers.
 - The board, split the way the palette action splits it, drew the worker table.
-- The session was ended after a passing run, a failing run and a run stopped
+- The test session was ended after a passing run, a failing run and a run stopped
   with `SIGTERM`. With no server, the script reports that it skipped.
 
 Also run by hand:
@@ -54,6 +55,28 @@ Also run by hand:
   uninstall removed the installed files and restored an existing `init.lua`
   byte for byte.
 - The `rex.bind` line from [Rex UI](rex-ui.md) passes `rex config check`.
+
+GitHub Actions: the tests pass on macOS and Ubuntu, and `shellcheck` and
+`luac` pass on Ubuntu. That run, on `main`, was before tab marks were added. The Linux job
+uses the fake rex.
+
+## Tab marks
+
+Seen on the live server, in extra sessions that were ended afterwards, with
+temporary state directories:
+
+- A tab nobody named has the label `Window` plus the last 8 characters of its
+  window ID. Renaming it to the empty string, or to spaces, restores that label.
+  Rex trims leading and trailing spaces, rejects control characters and rejects
+  more than 128 characters.
+- `rex window move` within a session, also of the active window, left the
+  session's active window unchanged.
+- `tests/smoke.sh`: marks and order after `spawn` and `adopt`; old and automatic
+  names restored by `release`; a renamed tab left alone; a tab that is both
+  worker and controller; a worker pane in a shared tab; a worker in another
+  session marked and not moved; `marks off` and `on`.
+- With two other sessions open, `spawn` and `release` took about 0.1 s
+  without marks and 0.2 to 0.26 s with them.
 
 ## Seen with Claude Code
 
@@ -104,7 +127,14 @@ not with `rex-tabs`.
 - The `idle` and `silent` watch events on the live server (fake rex only).
 - A Rex server restart, and whether block IDs survive it.
 - Many workers at once.
-- Linux, the CI workflow, `shellcheck` and `luac` (none were available here).
+- A real Rex server on Linux.
+- Tab marks as the app draws them, and that the app shows its automatic title
+  again once a name is cleared. Only labels were read, with the CLI.
+- `takeover` of marked tabs, nested ordering with more than two levels and
+  failing or slow renames on the live server (fake rex only).
+- Whether window IDs, and so tab marks, survive a Rex server restart.
+- `shellcheck` on the tab mark changes (not installed here).
+- `uninstall.sh` removing real marks (its test uses a stand-in command).
 
 ## Manual checklist
 

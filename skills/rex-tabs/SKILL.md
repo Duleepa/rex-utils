@@ -21,6 +21,7 @@ rex-tabs controllers [--json]
 rex-tabs output TARGET [--lines N]
 rex-tabs send TARGET [--no-enter] [--force] -- TEXT
 rex-tabs watch [--interval SECS] [--timeout SECS] [--once] [--replay]
+rex-tabs marks on|off|clear
 ```
 
 Every command also accepts `--controller BLOCK`.
@@ -35,6 +36,10 @@ Every command also accepts `--controller BLOCK`.
 6. **Use `--expect-status` when spawning an agent.** If `send` then refuses because there is no status or it is left over from another program, do not add `--force` on your own; tell the user.
 7. **Ask the user before `release --close` and before `takeover --force`.**
 8. **Send only what the user's task calls for.**
+
+## Tab marks
+
+`spawn`, `adopt`, `release` and `takeover` label tabs (`◆` controller, `↳ NAME` worker) and keep workers below their controller. Nothing else is needed. Do not rename or move those tabs yourself. Run `rex-tabs marks off` only if the user does not want marks (`on` brings them back, `clear` removes them once). A tab name is not evidence of ownership or state; use `rex-tabs list`.
 
 ## States
 
